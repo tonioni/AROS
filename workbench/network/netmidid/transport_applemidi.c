@@ -8,15 +8,17 @@
  * applemidi. The protocol is the link library rtpmidi's. */
 
 
+#include <netmidi/text.h>
+#include <netmidi/queue.h>
 #include "netmidid.h"
 
-#include <rtpmidi/applemidi.h>
-#include <rtpmidi/clock.h>
-#include <rtpmidi/peers.h>
-#include <rtpmidi/ports.h>
+#include <applemidi/applemidi.h>
+#include <applemidi/clock.h>
+#include <applemidi/peers.h>
+#include <netmidi/ports.h>
 #include <rtpmidi/receiver.h>
 #include <rtpmidi/rtpmidi.h>
-#include <rtpmidi/session.h>
+#include <applemidi/session.h>
 #include <rtpmidi/sender.h>
 #include <rtpmidi/timing.h>
 
@@ -47,7 +49,7 @@ struct stream {
     uint64_t last_activity;
     unsigned int retries;
     struct rtpmidi_sysex_assembler sysex;
-    struct rtpmidi_event_queue queue;
+    struct netmidi_event_queue queue;
     struct rtpmidi_sender sender;
     struct rtpmidi_receiver receiver;
     unsigned long timed;        /* events that came with a time to keep */
@@ -71,6 +73,11 @@ struct applemidi_runtime {
     /* when it was last invited, and how long until it is again */
     uint64_t again_tried;
     uint64_t again_wait;
+    /* a peer to invite wherever it is advertised, by its session's name */
+    char wanted[64];
+    int wanted_present;
+    uint64_t wanted_tried;
+    uint64_t wanted_wait;
     struct applemidi_peers peers;
     struct stream stream[APPLEMIDI_PEERS_MAX];
     unsigned long unknown_commands; /* AppleMIDI commands not used */
@@ -168,7 +175,7 @@ static void stream_begin(struct applemidi_runtime *rt, int index,
        slot has, and kept for the next */
     uint8_t *sysex_buffer = stream->sysex.bytes;
 
-    rtpmidi_queue_reset(&stream->queue);
+    netmidi_queue_reset(&stream->queue);
     memset(stream, 0, sizeof(*stream));
     if (!sysex_buffer)
         sysex_buffer = malloc(RTPMIDI_SYSEX_MAX);
@@ -181,7 +188,7 @@ static void stream_begin(struct applemidi_runtime *rt, int index,
     stream->sequence = (uint16_t)netmidid_random(now);
     applemidi_clock_init(&stream->clock, initiating, now);
     rtpmidi_sysex_reset(&stream->sysex);
-    rtpmidi_queue_reset(&stream->queue);
+    netmidi_queue_reset(&stream->queue);
     rtpmidi_sender_reset(&stream->sender);
     rtpmidi_receiver_init(&stream->receiver, &receiver_output, stream,
                           &stream->queue);
@@ -206,7 +213,7 @@ static void stream_forget(struct applemidi_runtime *rt, int index,
     applemidi_clock_init(&stream->clock, stream->initiating, now);
     stream->have_received_sequence = 0;
     rtpmidi_sysex_reset(&stream->sysex);
-    rtpmidi_queue_reset(&stream->queue);
+    netmidi_queue_reset(&stream->queue);
     if (stream->receiver.output) {
         rtpmidi_receiver_release_notes(&stream->receiver);
         rtpmidi_receiver_reset_channels(&stream->receiver);
@@ -403,8 +410,8 @@ static void receive_rtp(struct applemidi_runtime *rt, int index,
                     rtpmidi_clock_due(stream->sysex.timestamp, now,
                                  stream->clock.peer_to_local, &due) == 0 &&
                     stream_due(rt, stream, now, &due)) {
-                    if (due - now > RTPMIDI_QUEUE_HORIZON ||
-                        rtpmidi_queue_push_sysex(&stream->queue, due,
+                    if (due - now > NETMIDID_QUEUE_HORIZON ||
+                        netmidi_queue_push_sysex(&stream->queue, due,
                                             sysex_message,
                                             sysex_length) != 0)
                         puts(TAG "future SysEx event discarded");
@@ -424,8 +431,8 @@ static void receive_rtp(struct applemidi_runtime *rt, int index,
                 rtpmidi_clock_due(event.timestamp, now,
                              stream->clock.peer_to_local, &due) == 0 &&
                 stream_due(rt, stream, now, &due)) {
-                if (due - now > RTPMIDI_QUEUE_HORIZON ||
-                    rtpmidi_queue_push(&stream->queue, due, event.bytes,
+                if (due - now > NETMIDID_QUEUE_HORIZON ||
+                    netmidi_queue_push(&stream->queue, due, event.bytes,
                                   event.length) != 0)
                     puts(TAG "future MIDI event discarded");
                 continue;
@@ -575,7 +582,7 @@ static void receive_packet(struct applemidi_runtime *rt, int data_port)
         printf(TAG "session connected port=%d\n",
                rt->stream[index].port);
         {
-            size_t n = applemidi_name_fit(
+            size_t n = netmidi_name_fit(
                 packet.name, packet.name_length,
                 sizeof(rt->stream[index].count.name) - 1);
 
@@ -789,17 +796,17 @@ static void periodic_peer(struct applemidi_runtime *rt, int index,
     const struct applemidi_session *session =
         &rt->peers.peer[index].session;
     struct applemidi_packet packet;
-    struct rtpmidi_queued_event event;
+    struct netmidi_queued_event event;
     int data_port;
 
-    while (rtpmidi_queue_pop_due(&stream->queue, now, &event)) {
+    while (netmidi_queue_pop_due(&stream->queue, now, &event)) {
         if (event.sysex)
             rtpmidi_receiver_deliver_sysex(&stream->receiver, event.sysex,
                                            event.sysex_length);
         else
             rtpmidi_receiver_deliver(&stream->receiver, event.bytes,
                                      event.length);
-        rtpmidi_queue_event_release(&event);
+        netmidi_queue_event_release(&event);
     }
 
     if (session->phase == APPLEMIDI_SESSION_INVITING_CONTROL ||
@@ -838,6 +845,35 @@ static void periodic_peer(struct applemidi_runtime *rt, int index,
     }
 }
 
+static void applemidi_discovered(struct netmidid *d, void *self,
+                                 const struct netmidi_discovered *seen)
+{
+    struct applemidi_runtime *rt = self;
+    int wanted = rt->wanted[0] && strcmp(seen->name, rt->wanted) == 0;
+
+    (void)d;
+    if (seen->present)
+        printf(TAG "session \"%s\" found at %u.%u.%u.%u port %u\n",
+               seen->name, (unsigned int)(seen->address >> 24),
+               (unsigned int)((seen->address >> 16) & 255),
+               (unsigned int)((seen->address >> 8) & 255),
+               (unsigned int)(seen->address & 255),
+               (unsigned int)seen->port);
+    else
+        printf(TAG "session \"%s\" is gone\n", seen->name);
+    if (!wanted)
+        return;
+    if (seen->present) {
+        rt->configured = 1;
+        rt->configured_address = seen->address;
+        rt->configured_port = seen->port;
+        if (!rt->wanted_present) {
+            rt->wanted_wait = 0;        /* newly there: at once */
+            rt->wanted_tried = 0;
+        }
+    }
+    rt->wanted_present = seen->present;
+}
 
 static int applemidi_periodic(struct netmidid *d, void *self, uint64_t now)
 {
@@ -845,6 +881,29 @@ static int applemidi_periodic(struct netmidid *d, void *self, uint64_t now)
     int index;
 
     (void)d;
+    /* The peer we want is advertised and we have no session with it:
+       invite it, and again more slowly while it does not answer, up to
+       once a minute, and from the start again after a session. */
+    if (rt->wanted_present) {
+        int wanted = configured_index(rt);
+
+        if (wanted >= 0 && rt->peers.peer[wanted].session.phase ==
+                               APPLEMIDI_SESSION_CONNECTED) {
+            rt->wanted_tried = now ? now : 1;
+            rt->wanted_wait = NETMIDID_WANTED_FIRST_WAIT;
+        }
+    }
+    if (rt->wanted_present && configured_index(rt) < 0 &&
+        (!rt->wanted_tried ||
+         netmidid_elapsed(now, rt->wanted_tried) >= rt->wanted_wait)) {
+        printf(TAG "inviting \"%s\"\n", rt->wanted);
+        invite_configured(rt, now);
+        rt->wanted_tried = now ? now : 1;
+        rt->wanted_wait = rt->wanted_wait ? rt->wanted_wait * 2 :
+                          NETMIDID_WANTED_FIRST_WAIT;
+        if (rt->wanted_wait > NETMIDID_WANTED_LONGEST_WAIT)
+            rt->wanted_wait = NETMIDID_WANTED_LONGEST_WAIT;
+    }
     for (index = 0; index < APPLEMIDI_PEERS_MAX; ++index)
         if (rt->peers.peer[index].used)
             periodic_peer(rt, index, now);
@@ -857,6 +916,9 @@ static int applemidi_periodic(struct netmidid *d, void *self, uint64_t now)
         puts(TAG "peer timed out");
         drop_peer(rt, index, now);
     }
+    /* one wanted by name is invited when it is advertised */
+    if (rt->wanted[0])
+        return 0;
     /* The peer given by its address is invited again when there is no
        session with it, be it that it never answered or that it left:
        more slowly each time, up to once a minute, and from the start
@@ -868,15 +930,15 @@ static int applemidi_periodic(struct netmidid *d, void *self, uint64_t now)
             if (rt->peers.peer[index].session.phase ==
                     APPLEMIDI_SESSION_CONNECTED) {
                 rt->again_tried = now;
-                rt->again_wait = APPLEMIDI_WANTED_FIRST_WAIT;
+                rt->again_wait = NETMIDID_WANTED_FIRST_WAIT;
             }
         } else if (netmidid_elapsed(now, rt->again_tried) >=
                    rt->again_wait) {
             invite_configured(rt, now);
             rt->again_tried = now;
             rt->again_wait *= 2;
-            if (rt->again_wait > APPLEMIDI_WANTED_LONGEST_WAIT)
-                rt->again_wait = APPLEMIDI_WANTED_LONGEST_WAIT;
+            if (rt->again_wait > NETMIDID_WANTED_LONGEST_WAIT)
+                rt->again_wait = NETMIDID_WANTED_LONGEST_WAIT;
         }
     }
     return 0;
@@ -900,7 +962,7 @@ static int applemidi_next_due(struct netmidid *d, void *self, uint64_t *due)
     (void)d;
     for (index = 0; index < APPLEMIDI_PEERS_MAX; ++index)
         if (rt->peers.peer[index].used &&
-            rtpmidi_queue_next_due(&rt->stream[index].queue, &next) &&
+            netmidi_queue_next_due(&rt->stream[index].queue, &next) &&
             (!found || next < *due)) {
             *due = next;
             found = 1;
@@ -994,7 +1056,7 @@ static int applemidi_open(struct netmidid *d, void *self)
     now = netmidid_now();
     if (applemidi_peers_init(&rt->peers, netmidid_random(now),
                         (const uint8_t *)d->session_name,
-                        applemidi_text_length(d->session_name,
+                        netmidi_text_length(d->session_name,
                             sizeof(d->session_name) - 1)) != 0)
         return -1;
     if (config->max_peers)
@@ -1004,6 +1066,8 @@ static int applemidi_open(struct netmidid *d, void *self)
     /* An AppleMIDI session is found under its control port. */
     netmidi_discovery_add(d->discovery, d->session_name, "_apple-midi._udp",
                           rt->local_port);
+    netmidid_browse(d, &netmidid_applemidi, "_apple-midi._udp");
+    snprintf(rt->wanted, sizeof(rt->wanted), "%s", config->peer_name);
     return 0;
 }
 
@@ -1015,7 +1079,7 @@ static int applemidi_start(struct netmidid *d, void *self, uint64_t now)
     if (rt->configured && invite_configured(rt, now) != 0)
         return -1;
     rt->again_tried = now;
-    rt->again_wait = APPLEMIDI_WANTED_FIRST_WAIT;
+    rt->again_wait = NETMIDID_WANTED_FIRST_WAIT;
     printf(TAG "listening on UDP %u/%u\n", (unsigned int)rt->local_port,
            (unsigned int)rt->local_port + 1);
     fflush(stdout);
@@ -1052,6 +1116,7 @@ const struct netmidid_transport netmidid_applemidi = {
     applemidi_receive,
     applemidi_next_due,
     applemidi_periodic,
+    applemidi_discovered,
     applemidi_send,
     applemidi_flush,
     applemidi_counts,

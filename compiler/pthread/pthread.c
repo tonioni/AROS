@@ -27,6 +27,9 @@
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <proto/timer.h>
+#ifdef __AROS__
+#include <libraries/stdc.h>
+#endif
 
 #include <string.h>
 #include <stdio.h>
@@ -180,11 +183,14 @@ static int __m68k_sync_val_compare_and_swap(int *v, int o, int n)
 
 static int __m68k_sync_lock_test_and_set(int *v, int n)
 {
+    int old;
+
     Disable();
+    old = *v;
     (*v) = (n);
     Enable();
 
-    return n;
+    return old;
 }
 #undef __sync_lock_test_and_set
 #define __sync_lock_test_and_set(v, n) __m68k_sync_lock_test_and_set(v, n)
@@ -1551,9 +1557,7 @@ static int _obtain_sema_timed(struct SignalSemaphore *sema, const struct timespe
     BUGS
         Non-recursive ownership is not tracked. Acquiring a lock already held
         by the same task can deadlock. The source contains an explicit TODO
-        concerning yield frequency. The __mc68000__ replacement for
-        test-and-set returns the newly written value, so this loop cannot
-        observe an unlocked value through that replacement.
+        concerning yield frequency.
 
     SEE ALSO
         pthread_spin_trylock()
@@ -1605,11 +1609,6 @@ static int _obtain_sema_timed(struct SignalSemaphore *sema, const struct timespe
     NOTES
         Does not yield, sleep, or queue a waiter. Each successful acquisition
         requires a matching unlock.
-
-    BUGS
-        The __mc68000__ replacement for test-and-set returns the written value
-        instead of the old value; with a nonzero lock request this path
-        reports EBUSY even on an initially clear lock.
 
     SEE ALSO
         pthread_spin_lock()
@@ -2152,8 +2151,7 @@ static void OnceCleanup(void *arg)
         PTHREAD_ONCE_INIT: the initial compare-and-swap path can skip
         initialization. Cancellation during the callback also has nontrivial
         state and cleanup implications; do not assume a POSIX retry guarantee
-        without testing. On __mc68000__, its spin-lock helper also uses the
-        problematic test-and-set replacement.
+        without testing.
 
     SEE ALSO
         pthread_spin_lock()
@@ -2683,6 +2681,20 @@ static void OnceCleanup(void *arg)
 // Constructors, destructors
 //
 
+#ifdef __AROS__
+// exit(), abort() or an unhandled signal in a thread: the program's exit code
+// has to run in the program's task (stdc.library asks it to break), so only
+// this thread ends
+static void __pthread_TaskExit(int returncode)
+{
+    pthread_t thread = GetThreadId(GET_THIS_TASK);
+
+    (void)returncode;
+    if (thread != 0 && thread < PTHREAD_THREADS_MAX)
+        pthread_exit(PTHREAD_CANCELED);
+}
+#endif
+
 int __pthread_Init_Func(void)
 {
     DB2(bug("%s()\n", __FUNCTION__));
@@ -2698,6 +2710,9 @@ int __pthread_Init_Func(void)
     inf->task = GET_THIS_TASK;
 
     NEWLIST((struct List *)&inf->cleanup);
+#ifdef __AROS__
+    __stdc_set_taskexit(__pthread_TaskExit);
+#endif
     return TRUE;
 }
 
@@ -2714,6 +2729,9 @@ void __pthread_Exit_Func(void)
         return;
 
     __pthread_exiting = TRUE;
+#ifdef __AROS__
+    __stdc_set_taskexit(NULL);
+#endif
 
     // if we don't do this we can easily end up with unloaded code being executed
     for (i = 1; i < threads_used; i++)

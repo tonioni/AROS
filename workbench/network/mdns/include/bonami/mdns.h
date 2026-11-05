@@ -29,7 +29,7 @@
 /* Library identity (subsystem name, not API prefix) */
 
 #define BONAMI_LIB_VERSION   41
-#define BONAMI_LIB_REVISION  2
+#define BONAMI_LIB_REVISION  6
 
 /*------------------------------------------------------------------------*/
 /* DNS-SD well-known values */
@@ -70,10 +70,12 @@
 #define MDNS_BrowseRef          (MDNS_Dummy + 12)  /* MDNSBrowseRef output */
 #define MDNS_ResolveRef         (MDNS_Dummy + 13)  /* MDNSResolveRef output */
 
-/* AROS registration extensions; these values do not overlap upstream tags.
+/* AROS extensions; these values do not overlap upstream tags.
  * TXT items are separated by spaces; escape an item's space or backslash
  * with a backslash. Each decoded item becomes one DNS-SD TXT string. */
 #define MDNS_HostAddr           (MDNS_Dummy + 14)  /* ULONG IPv4, network order */
+#define MDNS_QueryRef           (MDNS_Dummy + 15)  /* MDNSQueryRef output */
+#define MDNS_Timeout            (MDNS_Dummy + 16)  /* ULONG seconds, 1..60 */
 #define MDNS_TimeToLive         (MDNS_Dummy + 17)  /* ULONG seconds, 1..4500 */
 
 /* AROS discovery: each operation has one bounded event queue,
@@ -97,6 +99,25 @@ struct MDNSDiscoveryEvent
     UBYTE de_TXT[MDNS_DISCOVERY_TXT_MAX];
 };
 
+/* One answer to QueryRecordA(). Names in PTR and SRV RDATA are expanded
+ * into uncompressed DNS wire labels, so the event never refers to the
+ * received packet. Interface is an IPv4 address in network byte order (zero
+ * on an IPv6-only link); InterfaceIndex is the scope/interface index. */
+#define MDNS_RECORD_DATA_MAX   512
+struct MDNSRecordEvent
+{
+    ULONG re_Code;
+    ULONG re_Interface;
+    ULONG re_TTL;
+    UWORD re_Type;
+    UWORD re_Class;
+    UWORD re_DataLength;
+    UWORD re_Reserved;
+    char  re_Name[256];
+    UBYTE re_Data[MDNS_RECORD_DATA_MAX];
+};
+#define re_InterfaceIndex re_Reserved
+
 /* Optional wakeup for a queue: a message the caller lends to mdnsd with
  * RequestMDNSEvent(). The caller sets er_Msg.mn_ReplyPort and mn_Length;
  * mdnsd sets er_Result and replies to it exactly once. Until then it
@@ -117,9 +138,9 @@ struct MDNSEventRequest
 #define MDNS_StatusRxPackets    (MDNS_Dummy + 20)  /* ULONG * RX datagram count */
 #define MDNS_StatusTxPackets    (MDNS_Dummy + 21)  /* ULONG * TX datagram count */
 #define MDNS_StatusRxAnswers    (MDNS_Dummy + 22)  /* ULONG * RX answer records */
-#define MDNS_StatusDbgRecs      (MDNS_Dummy + 23)  /* ULONG * records into handler */
-#define MDNS_StatusDbgPtr       (MDNS_Dummy + 24)  /* ULONG * PTR records seen */
-#define MDNS_StatusDbgNotify    (MDNS_Dummy + 25)  /* ULONG * hook fires attempted */
+#define MDNS_StatusDbgRecs      (MDNS_Dummy + 23)  /* ULONG * discovery records */
+#define MDNS_StatusDbgPtr       (MDNS_Dummy + 24)  /* ULONG * discovery PTR records */
+#define MDNS_StatusDbgNotify    (MDNS_Dummy + 25)  /* ULONG * queue delivery attempts */
 
 /*------------------------------------------------------------------------*/
 /* Registration / browse flags (DNSServiceFlags subset) */
@@ -135,6 +156,7 @@ struct MDNSEventRequest
 #define MEVENT_REMOVE           2
 #define MEVENT_RESOLVED         3
 #define MEVENT_RESOLVE_FAILED   4
+#define MEVENT_RECORD           5
 
 /*------------------------------------------------------------------------*/
 /* Return codes (0 = success, negative = MDNSERR_*) */

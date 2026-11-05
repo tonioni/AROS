@@ -18,7 +18,11 @@ FILES := \
     compwindow \
     planescreens \
     pointerpos \
-    scrollerwin 
+    scrollerwin \
+    compflicker \
+    windowinputregion \
+    windowinputdrop \
+    strgtextval
 
 EXEDIR := $(AROS_TESTS)/intuition
 

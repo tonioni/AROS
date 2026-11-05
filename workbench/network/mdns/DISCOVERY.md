@@ -1,15 +1,30 @@
 # Queued DNS-SD discovery
 
-bonami.library and mdnsd implement IPv4 service browse and asynchronous
+bonami.library and mdnsd implement service browse and asynchronous
 resolve, without running client hooks in mdnsd or starting dispatch
 processes. Each operation has one event queue, read in the
 caller's own task. A caller either reads it from a loop it already runs, or
 lends mdnsd a message that comes back when there is something to read. The
 original fifteen vectors keep their offsets and signatures. Vectors 16 and
 17 (LVO 20 and 21 after the four standard entries) append
-`ReadMDNSEvent(ref, event)` and `RequestMDNSEvent(ref, request)`. Library
-version is 41.2, private IPC version 3; the library and daemon must be
-installed together.
+`ReadMDNSEvent(ref, event)` and `RequestMDNSEvent(ref, request)`. They were
+introduced with library version 41.2 and private IPC version 3.
+
+Generic record queries append `LookupHostA()`, `QueryRecordA()`,
+`StopQuery()` and `ReadMDNSRecordEvent()` at LVOs 22 through 25. Library
+version is 41.3 and private IPC version 4 with these calls; the library and
+daemon must be installed together. Because `OpenLibrary()` checks the major
+version only, a caller that can run with 41.2 must require a version later than
+41, or version 41 with revision 3 or later, before calling LVO 22 or later. The
+record query is a new AROS interface, not a published original-BonAmi vector,
+so it is queue-native and has no unused Hook argument.
+
+Library revision 41.6 accepts and publishes AAAA records through the same
+generic query interface. `MDNSRecordEvent.re_Interface` remains the IPv4
+interface address in network byte order (zero on an IPv6-only link), and the
+existing reserved `UWORD` is named `re_InterfaceIndex` and contains the
+receiving link's scope/interface index. The structure size and old binaries
+are unchanged.
 
 ## Calls and ownership
 
@@ -71,11 +86,19 @@ require a prior browse/PTR. Stop the operation with `StopResolve()` after
 either result. Browse automatically resolves its instances and only emits
 complete snapshots, using `MEVENT_ADD` and `MEVENT_REMOVE`.
 
+The discovery-event ABI remains IPv4: an A record is required for its
+`de_Address`. AAAA-only hosts can be followed with the generic SRV and AAAA
+record-query API, which reports the link index without changing existing
+event structures. Once either A or AAAA is known, the daemon asks once for
+the other family but does not keep querying an address family the host does
+not publish.
+
 The queue-mode tag and an output reference are required. Non-NULL hooks and
 calls without the mode return `MDNSERR_NOTREADY`; no hook is dereferenced.
 Only `.local` TCP/UDP service types are supported. Nondefault flags and
-interface selection are rejected. No generic host lookup, record query,
-service-type enumeration or Envoy bridge is introduced in this slice.
+interface selection are rejected. No generic host lookup, record query or
+Envoy bridge is introduced in this slice.
+
 
 Each operation belongs to its creating Exec task ID. Another task cannot
 read, request or stop it. Stop removes both queued events and the operation
@@ -84,6 +107,18 @@ Close of the engine/the task's last library close releases all operations;
 the daemon's five-second reap timer removes those of a task that ended
 without stopping them, found with `FindTaskByPID()`. A client may read
 slowly, exit or fail without executing anything in mdnsd.
+
+## Service types on the link
+
+A browse of `_services._dns-sd._udp` (`MDNS_TYPE_SERVICES_DNS_SD`) is told
+the service types present on the link instead of instances (RFC 6763
+section 9). Each type is one snapshot: `de_Type` is the type, as
+`"_http._tcp"`, `de_Interface` the link it was seen on, and `de_Name`,
+`de_Address`, `de_Port` and the TXT are empty; nothing is resolved for it.
+`MEVENT_ADD` comes when a type is first seen and `MEVENT_REMOVE` when its
+last PTR expires or is withdrawn. A PTR there whose target is not a type
+(an instance, a name without `_tcp` or `_udp`) is left out. A resolve of
+that name is refused with `MDNSERR_BADTYPE`.
 
 ## Optional wakeup: a lent request
 
@@ -138,6 +173,55 @@ state: the queued removal is replaced by the addition that follows it.
 Consumers must replace entries by that identity rather than count
 ADD/REMOVE pairs.
 
+## Host lookup and generic record queries
+
+`LookupHostA(host, address, tags)` waits for the first IPv4 A answer, for
+three seconds by default or 1 through 60 seconds selected with
+`MDNS_Timeout`. A name without a dot is placed in `.local`; one trailing dot
+is accepted. The output address is in network byte order and is not modified
+on failure. This host's own announced name is answered locally.
+
+`QueryRecordA(name, type, tags)` starts a standing mDNS question. It
+requires `MDNS_EventMode=MDNS_EVENT_QUEUE` and an output `MDNS_QueryRef`, as
+browse and resolve require their output references. A call without queue
+mode returns `MDNSERR_NOTREADY`. Read each answer with
+`ReadMDNSRecordEvent()` and end the operation with `StopQuery()`.
+
+```c
+MDNSQueryRef ref = NULL;
+struct MDNSRecordEvent event;
+struct TagItem tags[] = {
+    { MDNS_EventMode, MDNS_EVENT_QUEUE },
+    { MDNS_QueryRef, (IPTR)&ref },
+    { TAG_DONE, 0 }
+};
+
+rc = QueryRecordA("_http._tcp.local", 12, tags); /* PTR */
+while (rc == MDNS_OK && ReadMDNSRecordEvent(ref, &event) == MDNS_OK) {
+    /* consume a complete record snapshot */
+}
+StopQuery(ref);
+```
+
+`RequestMDNSEvent()` accepts a query reference too. Its ownership,
+cancellation, daemon-restart and one-outstanding-request rules are unchanged;
+after an `MDNS_OK` reply, drain with `ReadMDNSRecordEvent()` instead. Query
+references have the same task ownership as browse and resolve references.
+
+`MDNSRecordEvent` contains the owner name, type, class without the cache-flush
+bit, remaining TTL, receiving interface address and index, and at most 512
+bytes of RDATA. PTR
+targets and the target following the first six bytes of SRV data are expanded
+to uncompressed DNS wire labels, so no compression pointer refers to a packet
+the caller cannot see. Other RDATA remains in wire byte order.
+
+There are eight query operations, at most four per task, and eight pending
+records per operation. Repeated copies of the same owner/type/class/interface
+and RDATA replace their pending event with the newest TTL. Exhaustion is
+terminal and reported as `MDNSERR_BUSY`; stop and start the query again.
+Standing questions retry with exponential backoff. They do not retain a
+record cache or put known answers in later questions.
+
 ## Data and wire behavior
 
 `MDNSDiscoveryEvent` has no pointers. It contains the instance's single UTF-8
@@ -155,9 +239,9 @@ Instances containing embedded NUL cannot be represented and are rejected.
 
 The cache is keyed by interface, owner/type and data, and holds only what an
 active operation can reach: the PTRs of a browsed type, the SRV and TXT of an
-instance of a browsed type or of an instance being resolved, and the A of a
+instance of a browsed type or of an instance being resolved, and the A/AAAA of a
 host such an SRV names. Records of services nobody asked for are not cached,
-refreshed or queried for (RFC 6762 section 5.2). An A record that arrives
+refreshed or queried for (RFC 6762 section 5.2). An address record that arrives
 before any SRV naming its host is held for one second (eight at most) and
 cached when that SRV comes; an older one is asked for again by the
 missing-record query. When the cache is full, the oldest
@@ -188,11 +272,19 @@ A multihomed/round-robin service exposes one currently selected address per
 interface; multiple-address selection and SRV priority/weight policy are not
 implemented. The last received usable record wins within that interface.
 
-The existing own-packet filter means local registrations are not reflected
-into this discovery cache. This slice discovers remote peers; explicit local
-reflection needs additional work. IPv6, passive duplicate-question suppression,
-negative caching/NSEC and continuation of oversized known-answer lists are
-not implemented. The parent service's other RFC limitations still apply.
+The own-packet filter remains in place, but records built for announced local
+registrations are fed directly to discovery and generic record queries on
+each interface. A browse, resolve, service-type enumeration or record query
+therefore sees local and remote services through the same event structures.
+Registration announcements, updates and goodbyes keep those local views in
+step; starting or refreshing an operation also replays the current local
+records without relying on multicast loopback. IPv6 sockets, AAAA
+publication/query and shared per-link A/AAAA caching are implemented. The
+legacy discovery event cannot represent an IPv6 endpoint, so IPv6-only
+browse/resolve remains for an appended, size-safe event API. Passive
+duplicate-question suppression, negative caching/NSEC and continuation of
+oversized known-answer lists are not implemented. The parent service's other
+RFC limitations still apply.
 
 Discovery adds LVOs 20 and 21 after the table of upstream Bonami, as accepted
 with #1695. A future upstream Bonami addition at either position will need an

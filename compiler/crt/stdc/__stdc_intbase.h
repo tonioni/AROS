@@ -24,6 +24,7 @@
 
 /* Some structs that are defined privately */
 struct signal_func_data;
+struct __stdc_memctx;
 
 struct StdCIntBase
 {
@@ -80,7 +81,14 @@ struct StdCIntBase
     
     /* locale */
     struct __locale             *__locale_cur;
-};
+
+    /* malloc.c: pool shared per program */
+    struct __stdc_memctx        *memctx;
+
+    /* __stdc_startup.c: the task whose stack exit_jmpbuf belongs to, and
+       how exit() ends any other task (__stdc_set_taskexit()) */
+    struct Task                 *startup_task;
+    void                        (*taskexit)(int);};
 
 /* Make a distinction between exit() and abort() */
 #define ABNORMAL_EXIT 0x00000001

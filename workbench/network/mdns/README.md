@@ -1,6 +1,6 @@
 # mdnsd and bonami.library
 
-`mdnsd` is a multicast DNS responder (RFC 6762) for AROSTCP. It answers for
+`mdnsd` is a dual-stack multicast DNS responder (RFC 6762) for AROSTCP. It answers for
 the host's name in the mDNS domain, `<hostname>.local`, on every interface
 that can multicast, so that other machines on the link find this one by name
 without a DNS server: `ping amiga.local`, `ssh amiga.local`.
@@ -13,7 +13,8 @@ an address or a port.
 It also browses for services and resolves them asynchronously, through a
 queue per operation with an optional wakeup by a lent request message. See
 [DISCOVERY.md](DISCOVERY.md) for the API, lifetime contract and limits.
-Generic host lookup and record queries remain separate.
+It can also list the service types present on the link (RFC 6763 section
+9). Generic host lookup and record queries remain separate.
 
 ## What it does
 
@@ -26,17 +27,20 @@ Generic host lookup and record queries remain separate.
   `name-2`, then `name-3`, and probes for that. When two hosts probe for the
   same name at the same moment, the one whose address sorts earlier waits a
   second and probes again (section 8.2).
-- **Answers.** An `A` or `ANY` question for the name is answered with the
-  address of the interface it came in on. A question from another port than
+- **Answers.** An `A`, `AAAA` or `ANY` question for the name is answered with
+  the addresses of the interface it came in on. A question from another port than
   5353, from a resolver that knows plain DNS, is answered to that port alone
   with its ID and question, a time to live of ten seconds and no cache-flush
   bit (section 6.7). A question with the unicast-response bit is answered to
   the asker alone when the group had the record within the last 30 seconds,
   and to the group otherwise (section 5.4).
-- **Interfaces.** One UDP 5353 socket for each interface that is up, can
-  multicast and has an IPv4 address, bound to it with `SO_BINDTODEVICE`. The
-  interfaces are looked at every three seconds; one that came, went or
-  changed its address makes mdnsd probe again.
+- **Interfaces.** An IPv4 UDP 5353 socket for each usable IPv4 interface,
+  bound with `SO_BINDTODEVICE`, and one IPv6 UDP 5353 socket joined to
+  `ff02::fb` on every usable IPv6 link. `IPV6_PKTINFO` identifies the input
+  link and scoped destinations select the output link. Tentative, duplicate,
+  detached and deprecated IPv6 addresses are not used. AROSTCP signals mdnsd
+  when an address changes, and a three-second scan remains as a fallback; a
+  link that came, went or changed its usable address makes mdnsd probe again.
 - **Goodbye.** When it stops, or lets go of the stack, it withdraws the
   record with a time to live of zero.
 
@@ -69,9 +73,10 @@ Generic host lookup and record queries remain separate.
 
 ## bonami.library
 
-The library holds no state: each call is a message to mdnsd's public port,
-and the reply is waited for. Without mdnsd the calls return
-`MDNSERR_NOENGINE`.
+The library holds no network state: network operations are messages to mdnsd's
+public port, and the reply is waited for. Without mdnsd those calls return
+`MDNSERR_NOENGINE`. `MakeTXTRecordA()` and `FreeTXTRecord()` are local memory
+helpers and do not need the daemon.
 
 | Function | What it does |
 |---|---|
@@ -82,20 +87,45 @@ and the reply is waited for. Without mdnsd the calls return
 | `DeregisterService(ref)` | withdraws it |
 
 Some upstream ABI slots remain compatibility stubs.
-`MakeTXTRecordA`, `GetMDNSStatusA`,
 `InquiryFromNIPCTagsA` and `PublishNIPCEntitiesA` return `MDNSERR_NOTREADY`.
-`FreeTXTRecord` and `UnpublishNIPCEntitiesA`
-do nothing. They invoke no callbacks, change no output buffers and take
-ownership of no memory. Public headers include the upstream handles,
+
+`GetMDNSStatusA()` returns one daemon-wide counter snapshot through the six
+existing `MDNS_Status*` output tags. RX/TX count successful datagrams and RX
+answers count answer-section records parsed from responses. The debug values
+count records offered to queued discovery, PTR records among them, and queue
+delivery attempts. Counters reset when mdnsd starts.
+
+Version 41.3 also provides `LookupHostA()` and queued generic record queries:
+`QueryRecordA()` / `StopQuery()`, `ReadMDNSRecordEvent()` and the existing
+`RequestMDNSEvent()` wakeup. See `DISCOVERY.md` for ownership, record format,
+bounds and restart behavior. Hook delivery remains deliberately unavailable;
+queries do not execute client code in mdnsd.
+Version 41.6 adds AAAA answers to generic queries. `MDNSRecordEvent` keeps
+the IPv4 interface address in `re_Interface` (zero on an IPv6-only link) and
+uses its existing reserved word as `re_InterfaceIndex`, the IPv6 scope ID.
+The queued browse, resolve and generic query APIs include services registered
+with this same mdnsd. Their canonical PTR, SRV, TXT, address and service-type
+records are reflected internally per interface; the daemon does not depend on
+receiving its own multicast packets. Updates and withdrawals produce the same
+queued changes as records learned from the link.
+`UnpublishNIPCEntitiesA` does nothing. The remaining compatibility stubs
+invoke no callbacks, change no output buffers and take ownership of no memory.
+Public headers include the upstream handles,
 events, flags, service snapshots, tags and Envoy definitions. These
 definitions preserve source compatibility; only the registration tags
 documented by the implemented functions are acted on in this release.
 
+`dnssd -q name rrtype` prints the queued answers of a generic query until
+Ctrl-C, and `dnssd -G v4 host` performs the bounded IPv4 lookup. `dnssd -Z`
+uses a short SRV record query for each discovered instance, so its zone output
+names the real SRV target and can use that name as the A owner; it never
+invents either value from the instance name.
+
 ### Task lifetime and compatibility
 
 The first fifteen slots, their order/registers and existing tag/error values
-follow upstream Bonami. The AROS implementation is version 41.2. Its daemon
-and library must be installed together: their private IPC is now version 3.
+follow upstream Bonami. The AROS implementation is version 41.6. Its daemon
+and library must be installed together: their private IPC is now version 5.
 
 Registration lifetime deliberately differs from upstream Bonami:
 
@@ -155,17 +185,19 @@ Started by hand it runs until Ctrl-C.
 
 ## Limits
 
-- IPv4 only: no `AAAA` record, and nothing is sent to `ff02::fb`.
+- The legacy `MDNSDiscoveryEvent` still contains one IPv4 endpoint and IPv4
+  interface address. AAAA records are cached and available through
+  `QueryRecordA()`, but an IPv6-only service does not complete legacy
+  browse/resolve until a compatible extended event API is added.
+- One usable IPv6 link-local address is selected per interface.
 - The number after a name that was lost is not remembered when mdnsd
   restarts: it starts from the system's name again.
 - At most eight interfaces.
 - A service's text is at most 256 characters, its instance name 63 bytes.
-- A question for the service types is not delayed, known answers that
-  come in a second packet are not waited for, and a record that went to
-  the group less than a second ago is sent again all the same.
-- It needs a stack that delivers IPv4 multicast to a socket that joined a
-  group, and a SANA-II driver that accepts `S2_ADDMULTICASTADDRESS` and
-  `S2_MULTICAST`.
+- Known answers that come in a second packet are not waited for.
+- It needs a stack that delivers IPv4/IPv6 multicast to sockets that joined
+  their groups, and a SANA-II driver that accepts the corresponding multicast
+  MAC registrations.
 
 ## Files
 

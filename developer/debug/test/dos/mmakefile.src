@@ -9,6 +9,8 @@ EXEDIR          := $(AROS_TESTS)/dos
 
 FILES := \
     addpart \
+    assignlocks \
+    auxstartup \
     clicreatenewproc \
     consolemodes \
     doslist \
@@ -16,15 +18,18 @@ FILES := \
     examine \
     examinefh \
     exnext \
+    exnextdelete \
     filetest \
     fread \
     fstest \
     getenv \
     inhibit \
     isinteractive \
+    lockrelative \
     match \
     matchtest \
     minicat \
+    mountcarry \
     mountlist \
     namefromfh \
     nil \
@@ -42,6 +47,8 @@ FILES := \
     scantest \
     scanvarstest \
     seektest \
+    seglistrelocs \
+    sfs_seek \
     setfiledate \
     setenv \
     setfilesize \
@@ -50,6 +57,7 @@ FILES := \
     systemtags_slave \
     systemtags2 \
     systemtags2_slave \
+    typeretry \
     waitforchar
 
 PURE_FILES := \

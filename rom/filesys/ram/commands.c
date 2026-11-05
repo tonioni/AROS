@@ -104,8 +104,8 @@ BOOL CmdStartup(struct Handler *handler, STRPTR name, struct DeviceNode *dev_nod
    if(error == 0)
    {
       handler->proc_port = proc_port;
-      handler->block_count = MEMBLOCKS(StrSize(default_vol_name)) +
-         MEMBLOCKS(sizeof(struct Handler));
+      handler->block_count = MemBlocks(StrSize(default_vol_name)) +
+         MemBlocks(sizeof(struct Handler));
       handler->min_block_size = MIN_BLOCK_SIZE;
       handler->max_block_size = MAX_BLOCK_SIZE;
       NewList((APTR)&handler->examinations);
@@ -1199,7 +1199,7 @@ struct Lock *CmdCreateDir(struct Handler *handler,
 
    /* Find parent directory and possible name clash */
 
-   dir = GetHardObject(handler, lock, name, &parent);
+   dir = GetObjectNoFollow(handler, lock, name, &parent);
    lock = NULL;
 
    /* Create a new directory */
@@ -1332,9 +1332,10 @@ BOOL CmdExamineFH(struct Handler *handler, struct Opening *opening,
 *	CmdExamineNext --
 *
 *   SYNOPSIS
-*	success = CmdExamineNext(handler, info)
+*	success = CmdExamineNext(handler, lock, info)
 *
-*	BOOL CmdExamineNext(struct Handler *, struct FileInfoBlock *);
+*	BOOL CmdExamineNext(struct Handler *, struct Lock *,
+*	   struct FileInfoBlock *);
 *
 *   FUNCTION
 *
@@ -1354,7 +1355,8 @@ BOOL CmdExamineFH(struct Handler *handler, struct Opening *opening,
 *
 */
 
-BOOL CmdExamineNext(struct Handler *handler, struct FileInfoBlock *info)
+BOOL CmdExamineNext(struct Handler *handler, struct Lock *lock,
+   struct FileInfoBlock *info)
 {
    struct Examination *examination;
    BOOL flag = info->fib_DiskKey & 0x1L;
@@ -1363,6 +1365,13 @@ BOOL CmdExamineNext(struct Handler *handler, struct FileInfoBlock *info)
    examination = (struct Examination *)info->fib_DiskKey;
    if (!flag)
    {
+      /* A finished scan clears the key. It must not start again */
+      if(info->fib_DiskKey == 0)
+      {
+         SetIoErr(ERROR_NO_MORE_ENTRIES);
+         return FALSE;
+      }
+
       /* This is a first call into ExNext, turn Object into Examination */
       /* This is done only for ExNext calls, doing it for every Examine call would
          leave a growing list of abandoned and not freed examinations, as there is
@@ -1374,7 +1383,12 @@ BOOL CmdExamineNext(struct Handler *handler, struct FileInfoBlock *info)
          return FALSE;
       }
       AddTail((APTR)&handler->examinations, (APTR)examination);
-      examination->next_object = (struct Object *)info->fib_DiskKey;
+
+      /* Nothing tracks the key left by Examine, so the entry it names may
+         have been deleted since. Start from the directory's first entry */
+      lock = FIXLOCK(handler, lock);
+      examination->next_object = (APTR)((struct Object *)
+         ((struct FileLock *)lock)->fl_Key)->elements.mlh_Head;
       info->fib_DiskKey = (IPTR)examination;
    }
 
@@ -1480,10 +1494,7 @@ BOOL CmdExamineAll(struct Handler *handler, struct Lock *lock,
          struct_size = examine_sizes[type - 1];
          name = ((struct Node *)object)->ln_Name;
          name_size = StrSize(name);
-         if(((struct Node *)object)->ln_Pri == ST_SOFTLINK)
-            comment = &((struct Node *)object)->ln_Type;
-         else
-            comment = object->comment;
+         comment = object->comment;
          if(comment)
             comment_size = StrSize(comment);
          else
@@ -1698,9 +1709,9 @@ BOOL CmdInfo(struct Handler *handler, struct InfoData *info_data)
       disk_state = ID_VALIDATED;
    info_data->id_DiskState = disk_state;
    info_data->id_NumBlocks = handler->block_count
-      + MEMBLOCKS(AvailMem(MEMF_ANY));
+      + MemBlocks(AvailMem(MEMF_ANY));
    info_data->id_NumBlocksUsed = handler->block_count;
-   info_data->id_BytesPerBlock = MEM_BLOCKSIZE;
+   info_data->id_BytesPerBlock = RAM_BLOCKSIZE;
    info_data->id_DiskType = ID_DOS_DISK;
    info_data->id_VolumeNode = MKBADDR(handler->volume);
    info_data->id_InUse = DOSBOOL(handler->lock_count > 1);
@@ -1746,7 +1757,7 @@ BOOL CmdSetProtect(struct Handler *handler, struct Lock *lock,
 
    /* Set new protection flags if object isn't in use */
 
-   object = GetHardObject(handler, lock, name, NULL);
+   object = GetObjectNoFollow(handler, lock, name, NULL);
    if(object != NULL)
    {
       if(handler->locked)
@@ -1813,7 +1824,7 @@ BOOL CmdSetComment(struct Handler *handler, struct Lock *lock,
 
    /* Get object */
 
-   object = GetHardObject(handler, lock, name, NULL);
+   object = GetObjectNoFollow(handler, lock, name, NULL);
    if(object == NULL)
       error = IoErr();
    else
@@ -1903,14 +1914,14 @@ BOOL CmdRenameObject(struct Handler *handler, struct Lock *old_lock,
 
    /* Get object to be moved */
 
-   object = GetHardObject(handler, old_lock, old_name, NULL);
+   object = GetObjectNoFollow(handler, old_lock, old_name, NULL);
    if(object == NULL)
       error = IoErr();
 
    /* Get destination directory and check if a different object already has
       the target name */
 
-   duplicate = GetHardObject(handler, new_lock, new_name, &parent);
+   duplicate = GetObjectNoFollow(handler, new_lock, new_name, &parent);
    if(duplicate && duplicate != object)
       error = ERROR_OBJECT_EXISTS;
    if(parent == NULL)
@@ -1971,7 +1982,7 @@ BOOL CmdRenameObject(struct Handler *handler, struct Lock *old_lock,
          /* Update notifications */
 
          NotifyAll(handler, object, FALSE);
-         if(object->node.ln_Pri > 0)
+         if(object->node.ln_Pri > 0 && object->node.ln_Pri != ST_SOFTLINK)
             RematchNotifyRequests(handler);
          else
          {
@@ -2102,7 +2113,7 @@ BOOL CmdSetDate(struct Handler *handler, struct Lock *lock, STRPTR name,
 
    if(error == 0)
    {
-      object = GetHardObject(handler, lock, name, NULL);
+      object = GetObjectNoFollow(handler, lock, name, NULL);
       if(object != NULL)
       {
          error = ramSecCheckProperty(handler, object);
@@ -2342,7 +2353,7 @@ BOOL CmdMakeLink(struct Handler *handler, struct Lock *lock, STRPTR name,
 
    /* Find parent directory and possible name clash */
 
-   link = GetHardObject(handler, lock, name, &parent);
+   link = GetObjectNoFollow(handler, lock, name, &parent);
    if(link != NULL)
       error = ERROR_OBJECT_EXISTS;
    else if(parent == NULL)

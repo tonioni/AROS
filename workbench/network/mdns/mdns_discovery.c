@@ -21,7 +21,7 @@
 #define DISC_SESSIONS 16
 #define DISC_QUEUE 8
 #define DISC_TTL_MAX 4500
-#define DISC_PENDING 8      /* A records held for an SRV yet to come */
+#define DISC_PENDING 8      /* A/AAAA records held for an SRV yet to come */
 #define DISC_PENDING_TICKS 50
 
 struct DiscoveryRecord
@@ -31,13 +31,16 @@ struct DiscoveryRecord
     UWORD type, length;
     ULONG link, expires, received, refresh, ttl, serial;
     ULONG nextMissing, missingInterval;
-    UWORD refreshStep;
+    UWORD refreshStep, missingAddressQueries;
 };
+
+#define DISC_ASKED_A       1
+#define DISC_ASKED_AAAA    2
 struct PendingAddress
 {
     UBYTE key[256];
-    UBYTE data[4];
-    UWORD rclass;
+    UBYTE data[16];
+    UWORD type, length, rclass;
     ULONG link, ttl, received;
 };
 struct DiscoveryView
@@ -45,6 +48,7 @@ struct DiscoveryView
     UBYTE key[256];
     ULONG link;
     BOOL active, present;
+    BOOL type;          /* key is a service type, from type enumeration */
     struct MDNSDiscoveryEvent event;
 };
 struct DiscoverySession
@@ -72,6 +76,15 @@ struct MDNSDiscovery
     /* An A that came before the SRV naming its host: kept a second, so
      * that the order records arrive in does not matter. */
     struct PendingAddress pending[DISC_PENDING];
+};
+
+/* RFC 6763 section 9: the PTRs of this name point at the service types
+ * on the link, not at instances. */
+static const UBYTE services_key[] = {
+    9, '_', 's', 'e', 'r', 'v', 'i', 'c', 'e', 's',
+    7, '_', 'd', 'n', 's', '-', 's', 'd',
+    4, '_', 'u', 'd', 'p',
+    5, 'l', 'o', 'c', 'a', 'l', 0
 };
 
 static BOOL due(ULONG now, ULONG deadline)
@@ -216,10 +229,12 @@ static BOOL live(const struct DiscoverySession *s)
     return s->handle != NULL && !s->failed && !(s->resolve && s->resolved);
 }
 
-static void enqueue(struct DiscoverySession *s, const struct MDNSDiscoveryEvent *event)
+static void enqueue(struct MDNSDaemon *md, struct DiscoverySession *s,
+    const struct MDNSDiscoveryEvent *event)
 {
     UWORD i;
 
+    md->md_DiscoveryNotify++;
     if (s->failed) {
         return;
     }
@@ -246,8 +261,10 @@ static void enqueue(struct DiscoverySession *s, const struct MDNSDiscoveryEvent 
     wake(s, MDNS_OK);
 }
 
-static void notify(struct MDNSDiscovery *d, const struct DiscoveryView *view, ULONG code)
+static void notify(struct MDNSDaemon *md, const struct DiscoveryView *view,
+    ULONG code)
 {
+    struct MDNSDiscovery *d = md->md_Discovery;
     LONG i;
     struct MDNSDiscoveryEvent event = view->event;
 
@@ -256,8 +273,9 @@ static void notify(struct MDNSDiscovery *d, const struct DiscoveryView *view, UL
         struct DiscoverySession *s = &d->sessions[i];
 
         if (s->handle != NULL && !s->resolve &&
-            same_key(s->key, view->key + view->key[0] + 1)) {
-            enqueue(s, &event);
+            same_key(s->key, view->type ? services_key :
+                view->key + view->key[0] + 1)) {
+            enqueue(md, s, &event);
         }
     }
 }
@@ -283,7 +301,7 @@ static struct DiscoveryRecord *find_record(struct MDNSDiscovery *d,
 /*
  * What an active operation can reach, and so what is cached, refreshed and
  * asked for: the PTRs of a browsed type; the SRV and TXT of an instance of
- * a browsed type, or of an instance being resolved; the A of a host that
+ * a browsed type, or of an instance being resolved; the A/AAAA of a host that
  * such an SRV names. Everything else on the network is left alone
  * (RFC 6762 section 5.2 asks for queries only for what someone wants).
  */
@@ -341,6 +359,7 @@ static BOOL wanted(const struct MDNSDiscovery *d, UWORD type, const UBYTE *key,
     case DNS_TYPE_TXT:
         return wanted_instance(d, key);
     case DNS_TYPE_A:
+    case DNS_TYPE_AAAA:
         return wanted_host(d, key, link, now);
     }
     return FALSE;
@@ -360,6 +379,7 @@ static void mark_wanted_records(const struct MDNSDiscovery *d, ULONG now,
         const struct DiscoveryRecord *r = &d->records[i];
 
         if (r->type != 0 && r->type != DNS_TYPE_A &&
+            r->type != DNS_TYPE_AAAA &&
             !due(now, r->expires) &&
             wanted(d, r->type, r->key, r->link, now)) {
             marked[i] = TRUE;
@@ -374,7 +394,8 @@ static void mark_wanted_records(const struct MDNSDiscovery *d, ULONG now,
         for (j = 0; j < DISC_RECORDS; j++) {
             const struct DiscoveryRecord *addr = &d->records[j];
 
-            if (addr->type == DNS_TYPE_A && addr->link == srv->link &&
+            if ((addr->type == DNS_TYPE_A || addr->type == DNS_TYPE_AAAA) &&
+                addr->link == srv->link &&
                 !due(now, addr->expires) &&
                 same_key(addr->key, srv->data + 6)) {
                 marked[j] = TRUE;
@@ -390,7 +411,7 @@ static void fail_wanting(struct MDNSDiscovery *d, UWORD type, const UBYTE *key,
 {
     LONG i;
 
-    if (type == DNS_TYPE_A) {
+    if (type == DNS_TYPE_A || type == DNS_TYPE_AAAA) {
         for (i = 0; i < DISC_RECORDS; i++) {
             const struct DiscoveryRecord *r = &d->records[i];
 
@@ -414,8 +435,20 @@ static void fail_wanting(struct MDNSDiscovery *d, UWORD type, const UBYTE *key,
     }
 }
 
-static BOOL snapshot(struct MDNSDiscovery *d, const UBYTE *key, ULONG link,
-    struct MDNSDiscoveryEvent *out, ULONG now)
+static ULONG interface_address4(const struct MDNSDaemon *md, ULONG link)
+{
+    LONG i;
+
+    for (i = 0; i < md->md_IfCount; i++) {
+        if (md->md_Ifs[i].mi_Index == link) {
+            return md->md_Ifs[i].mi_Addr;
+        }
+    }
+    return 0;
+}
+
+static BOOL snapshot(const struct MDNSDaemon *md, struct MDNSDiscovery *d,
+    const UBYTE *key, ULONG link, struct MDNSDiscoveryEvent *out, ULONG now)
 {
     const struct DiscoveryRecord *srv = find_record(d, key, link, DNS_TYPE_SRV, now);
     const struct DiscoveryRecord *txt = find_record(d, key, link, DNS_TYPE_TXT, now);
@@ -441,32 +474,53 @@ static BOOL snapshot(struct MDNSDiscovery *d, const UBYTE *key, ULONG link,
     memcpy(out->de_Type + n + 1, type + n + 2, 4);
     out->de_Port = ((UWORD)srv->data[4] << 8) | srv->data[5];
     memcpy(&out->de_Address, addr->data, 4);
-    out->de_Interface = htonl(link);
+    out->de_Interface = htonl(interface_address4(md, link));
     out->de_TXTLength = txt->length;
     memcpy(out->de_TXT, txt->data, txt->length);
     return TRUE;
 }
 
-static BOOL valid_instance(const UBYTE *key)
+static BOOL is_services(const UBYTE *key)
+{
+    return same_key(key, services_key);
+}
+
+/* A service type as labels, "_http", "_tcp", "local". */
+static BOOL valid_type(const UBYTE *key)
 {
     UBYTE expected[256];
     char type[MDNS_MAX_TYPE + 1];
-    const UBYTE *suffix;
-    LONG n;
+    LONG n = key[0];
 
+    if (n < 2 || n + 5 > MDNS_MAX_TYPE || key[n + 1] != 4) {
+        return FALSE;
+    }
+    memcpy(type, key + 1, n);
+    type[n] = '.';
+    memcpy(type + n + 1, key + n + 2, 4);
+    type[n + 5] = '\0';
+    return type_key(type, expected) && same_key(expected, key);
+}
+
+/* What a type found by enumeration is told as: its type, no instance. */
+static void type_event(const struct MDNSDaemon *md, const UBYTE *key,
+    ULONG link, struct MDNSDiscoveryEvent *out)
+{
+    LONG n = key[0];
+
+    memset(out, 0, sizeof(*out));
+    memcpy(out->de_Type, key + 1, n);
+    out->de_Type[n] = '.';
+    memcpy(out->de_Type + n + 1, key + n + 2, 4);
+    out->de_Interface = htonl(interface_address4(md, link));
+}
+
+static BOOL valid_instance(const UBYTE *key)
+{
     if (key[0] == 0 || key[0] > 63 || memchr(key + 1, 0, key[0]) != NULL) {
         return FALSE;
     }
-    suffix = key + key[0] + 1;
-    n = suffix[0];
-    if (n < 2 || n + 5 > MDNS_MAX_TYPE || suffix[n + 1] != 4) {
-        return FALSE;
-    }
-    memcpy(type, suffix + 1, n);
-    type[n] = '.';
-    memcpy(type + n + 1, suffix + n + 2, 4);
-    type[n + 5] = '\0';
-    return type_key(type, expected) && same_key(expected, suffix);
+    return valid_type(key + key[0] + 1);
 }
 
 /* Whether any browse or resolve wants records at all. */
@@ -481,8 +535,9 @@ static BOOL discovering(const struct MDNSDiscovery *d)
     }
     return FALSE;
 }
-static void hold_address(struct MDNSDiscovery *d, UWORD rclass, ULONG ttl,
-    const UBYTE *key, const UBYTE *data, ULONG link, ULONG now)
+static void hold_address(struct MDNSDiscovery *d, UWORD type, UWORD rclass,
+    ULONG ttl, const UBYTE *key, const UBYTE *data, UWORD length,
+    ULONG link, ULONG now)
 {
     struct PendingAddress *slot = &d->pending[0];
     LONG i;
@@ -490,7 +545,7 @@ static void hold_address(struct MDNSDiscovery *d, UWORD rclass, ULONG ttl,
     for (i = 0; i < DISC_PENDING; i++) {
         struct PendingAddress *a = &d->pending[i];
 
-        if (a->link == link && same_key(a->key, key)) {
+        if (a->type == type && a->link == link && same_key(a->key, key)) {
             slot = a;
             break;
         }
@@ -500,7 +555,9 @@ static void hold_address(struct MDNSDiscovery *d, UWORD rclass, ULONG ttl,
         }
     }
     memcpy(slot->key, key, 256);
-    memcpy(slot->data, data, 4);
+    memcpy(slot->data, data, length);
+    slot->type = type;
+    slot->length = length;
     slot->rclass = rclass;
     slot->ttl = ttl;
     slot->link = link;
@@ -513,6 +570,7 @@ static void cache(struct MDNSDiscovery *d, UWORD type, UWORD rclass, ULONG ttl,
     LONG i;
     struct DiscoveryRecord *slot = NULL;
     ULONG missingAt = 0, missingInterval = 50;
+    UWORD missingAddressQueries = 0;
 
     for (i = 0; i < DISC_RECORDS; i++) {
         struct DiscoveryRecord *r = &d->records[i];
@@ -546,12 +604,14 @@ static void cache(struct MDNSDiscovery *d, UWORD type, UWORD rclass, ULONG ttl,
     if (slot != NULL) {
         missingAt = slot->nextMissing;
         missingInterval = slot->missingInterval;
+        missingAddressQueries = slot->missingAddressQueries;
     }
     /* A record already held is renewed; a new one only when an operation
      * can reach it. */
     if (slot == NULL && !wanted(d, type, key, link, now)) {
-        if (type == DNS_TYPE_A && discovering(d)) {
-            hold_address(d, rclass, ttl, key, data, link, now);
+        if ((type == DNS_TYPE_A || type == DNS_TYPE_AAAA) && discovering(d)) {
+            hold_address(d, type, rclass, ttl, key, data, (UWORD)size,
+                link, now);
         }
         return;
     }
@@ -593,6 +653,7 @@ static void cache(struct MDNSDiscovery *d, UWORD type, UWORD rclass, ULONG ttl,
     slot->serial = ++d->serial;
     slot->nextMissing = missingAt;
     slot->missingInterval = missingInterval;
+    slot->missingAddressQueries = missingAddressQueries;
     slot->expires = now + slot->ttl * 50;
     slot->refresh = now + slot->ttl * (40 + now % 2); /* 80–82 percent */
     if (type == DNS_TYPE_SRV) {
@@ -605,8 +666,8 @@ static void cache(struct MDNSDiscovery *d, UWORD type, UWORD rclass, ULONG ttl,
                 struct PendingAddress held = *a;
 
                 memset(a, 0, sizeof(*a));
-                cache(d, DNS_TYPE_A, held.rclass, held.ttl, held.key, held.data,
-                      4, held.link, now);
+                cache(d, held.type, held.rclass, held.ttl, held.key,
+                      held.data, held.length, held.link, now);
             }
         }
     }
@@ -619,8 +680,12 @@ void mdnsDiscoveryRecord(struct MDNSDaemon *md, const struct MDNSRecord *record,
     UBYTE key[256] = {0}, data[512] = {0};
     LONG size = record->rdlength, consumed;
     ULONG now = mdnsTicks();
-    ULONG link = md->md_SendIf >= 0 ? md->md_Ifs[md->md_SendIf].mi_Addr : 0;
+    ULONG link = md->md_SendIf >= 0 ? md->md_Ifs[md->md_SendIf].mi_Index : 0;
 
+    md->md_DiscoveryRecords++;
+    if (record->type == DNS_TYPE_PTR) {
+        md->md_DiscoveryPTR++;
+    }
     if (d == NULL || (record->rclass & 0x7fff) != DNS_CLASS_IN ||
         link == 0 || decode(pkt, length, ownerOffset, key) < 0 ||
         record->rdoffset < 0 || record->rdoffset + size > length) {
@@ -628,8 +693,11 @@ void mdnsDiscoveryRecord(struct MDNSDaemon *md, const struct MDNSRecord *record,
     }
     if (record->type == DNS_TYPE_PTR) {
         consumed = decode(pkt, length, record->rdoffset, data);
-        if (consumed != size || !valid_instance(data) ||
-            !same_key(key, data + data[0] + 1)) {
+        if (consumed != size) {
+            return;
+        }
+        if (is_services(key) ? !valid_type(data) :
+            !valid_instance(data) || !same_key(key, data + data[0] + 1)) {
             return;
         }
         size = key_length(data);
@@ -661,6 +729,11 @@ void mdnsDiscoveryRecord(struct MDNSDaemon *md, const struct MDNSRecord *record,
             return;
         }
         memcpy(data, record->rdata, 4);
+    } else if (record->type == DNS_TYPE_AAAA) {
+        if (size != 16) {
+            return;
+        }
+        memcpy(data, record->rdata, 16);
     } else {
         return;
     }
@@ -679,7 +752,7 @@ static void send_question(struct MDNSDaemon *md, const UBYTE *key, UWORD type, U
 
     if (link == 0) {
         for (i = 0; i < md->md_IfCount; i++) {
-            send_question(md, key, type, md->md_Ifs[i].mi_Addr);
+            send_question(md, key, type, md->md_Ifs[i].mi_Index);
         }
         return;
     }
@@ -724,7 +797,7 @@ static void send_question(struct MDNSDaemon *md, const UBYTE *key, UWORD type, U
     pkt[6] = answers >> 8;
     pkt[7] = answers;
     for (i = 0; i < md->md_IfCount; i++) {
-        if (link == 0 || md->md_Ifs[i].mi_Addr == link) {
+        if (link == 0 || md->md_Ifs[i].mi_Index == link) {
             mdnsNetSendOn(md, i, pkt, pos);
         }
     }
@@ -747,12 +820,13 @@ static struct DiscoveryView *view_of(struct MDNSDiscovery *d,
 static void release_type_views(struct MDNSDiscovery *d, const UBYTE *type)
 {
     LONG i;
+    BOOL services = is_services(type);
 
     for (i = 0; i < DISC_VIEWS; i++) {
         struct DiscoveryView *view = &d->views[i];
 
-        if (view->key[0] != 0 &&
-            same_key(view->key + view->key[0] + 1, type)) {
+        if (view->key[0] != 0 && view->type == services &&
+            (services || same_key(view->key + view->key[0] + 1, type))) {
             memset(view, 0, sizeof(*view));
         }
     }
@@ -782,7 +856,7 @@ static void refresh_views(struct MDNSDaemon *md, ULONG now)
 
         if (v->key[0] != 0 && !v->active) {
             if (v->present) {
-                notify(d, v, MEVENT_REMOVE);
+                notify(md, v, MEVENT_REMOVE);
             }
             memset(v, 0, sizeof(*v));
         }
@@ -801,6 +875,7 @@ static void refresh_views(struct MDNSDaemon *md, ULONG now)
                 memcpy(view->key, r->data, 256);
                 view->link = r->link;
                 view->active = TRUE;
+                view->type = is_services(r->key);
                 break;
             }
         }
@@ -828,13 +903,18 @@ static void refresh_views(struct MDNSDaemon *md, ULONG now)
         if (v->key[0] == 0) {
             continue;
         }
-        present = snapshot(d, v->key, v->link, &event, now);
+        if (v->type) {
+            type_event(md, v->key, v->link, &event);
+            present = TRUE;
+        } else {
+            present = snapshot(md, d, v->key, v->link, &event, now);
+        }
         if (v->present && (!present || memcmp(&event, &v->event, sizeof(event)) != 0)) {
-            notify(d, v, MEVENT_REMOVE);
+            notify(md, v, MEVENT_REMOVE);
         }
         if (present && (!v->present || memcmp(&event, &v->event, sizeof(event)) != 0)) {
             v->event = event;
-            notify(d, v, MEVENT_ADD);
+            notify(md, v, MEVENT_ADD);
         }
         v->present = present;
     }
@@ -878,9 +958,10 @@ void mdnsDiscoveryTick(struct MDNSDaemon *md)
             struct MDNSDiscoveryEvent event;
 
             for (j = 0; rebuild && j < md->md_IfCount; j++) {
-                if (snapshot(d, s->key, md->md_Ifs[j].mi_Addr, &event, now)) {
+                if (snapshot(md, d, s->key, md->md_Ifs[j].mi_Index,
+                        &event, now)) {
                     event.de_Code = MEVENT_RESOLVED;
-                    enqueue(s, &event);
+                    enqueue(md, s, &event);
                     s->resolved = TRUE;
                     d->changed = TRUE;
                     break;
@@ -889,7 +970,7 @@ void mdnsDiscoveryTick(struct MDNSDaemon *md)
             if (!s->resolved && due(now, s->deadline)) {
                 memset(&event, 0, sizeof(event));
                 event.de_Code = MEVENT_RESOLVE_FAILED;
-                enqueue(s, &event);
+                enqueue(md, s, &event);
                 s->resolved = TRUE;
                 d->changed = TRUE;
             }
@@ -905,6 +986,7 @@ void mdnsDiscoveryTick(struct MDNSDaemon *md)
         if (s->resolve) {
             send_question(md, s->key, DNS_TYPE_TXT, 0);
         }
+        mdnsRegAnswerLocal(md, MDNS_REFLECT_DISCOVERY, NULL);
         s->nextQuery = now + s->interval;
         if (s->interval < 180000) {
             s->interval *= 2;
@@ -936,7 +1018,7 @@ void mdnsDiscoveryTick(struct MDNSDaemon *md)
         if (!due(now, r->nextMissing)) {
             continue;
         }
-        if (r->type == DNS_TYPE_PTR) {
+        if (r->type == DNS_TYPE_PTR && !is_services(r->key)) {
             if (find_record(d, r->data, r->link, DNS_TYPE_SRV, now) == NULL) {
                 send_question(md, r->data, DNS_TYPE_SRV, r->link);
                 missing = TRUE;
@@ -945,10 +1027,33 @@ void mdnsDiscoveryTick(struct MDNSDaemon *md)
                 send_question(md, r->data, DNS_TYPE_TXT, r->link);
                 missing = TRUE;
             }
-        } else if (r->type == DNS_TYPE_SRV &&
-            find_record(d, r->data + 6, r->link, DNS_TYPE_A, now) == NULL) {
-            send_question(md, r->data + 6, DNS_TYPE_A, r->link);
-            missing = TRUE;
+        } else if (r->type == DNS_TYPE_SRV) {
+            BOOL haveA = find_record(d, r->data + 6, r->link,
+                DNS_TYPE_A, now) != NULL;
+            BOOL haveAAAA = find_record(d, r->data + 6, r->link,
+                DNS_TYPE_AAAA, now) != NULL;
+
+            /* Until one usable address arrives, retry both families with
+             * the normal backoff. Once either family is known, the service
+             * is reachable: ask for the other family once, but do not keep
+             * querying forever when the host intentionally publishes only
+             * A or only AAAA. */
+            if (!haveA && !haveAAAA) {
+                send_question(md, r->data + 6, DNS_TYPE_A, r->link);
+                send_question(md, r->data + 6, DNS_TYPE_AAAA, r->link);
+                r->missingAddressQueries = 0;
+                missing = TRUE;
+            } else if (!haveA &&
+                !(r->missingAddressQueries & DISC_ASKED_A)) {
+                send_question(md, r->data + 6, DNS_TYPE_A, r->link);
+                r->missingAddressQueries |= DISC_ASKED_A;
+            } else if (!haveAAAA &&
+                !(r->missingAddressQueries & DISC_ASKED_AAAA)) {
+                send_question(md, r->data + 6, DNS_TYPE_AAAA, r->link);
+                r->missingAddressQueries |= DISC_ASKED_AAAA;
+            } else if (haveA && haveAAAA) {
+                r->missingAddressQueries = 0;
+            }
         }
         if (!missing) {
             r->missingInterval = 50;
@@ -1006,7 +1111,11 @@ LONG mdnsDiscoveryMessage(struct MDNSDaemon *md, struct MDNSIPCMsg *msg)
         }
         memset(s, 0, sizeof(*s));
         s->resolve = msg->mi_Command == MDNS_IPC_RESOLVE;
-        if (!type_key(msg->mi_ServiceType, s->key)) {
+        if (!s->resolve && Stricmp(msg->mi_ServiceType,
+                MDNS_TYPE_SERVICES_DNS_SD) == 0) {
+            /* type enumeration: the types on the link, each once */
+            memcpy(s->key, services_key, sizeof(services_key));
+        } else if (!type_key(msg->mi_ServiceType, s->key)) {
             return MDNSERR_BADTYPE;
         }
         if (s->resolve) {
@@ -1028,14 +1137,16 @@ LONG mdnsDiscoveryMessage(struct MDNSDaemon *md, struct MDNSIPCMsg *msg)
         msg->mi_Handle = s->handle;
         msg->mi_DaemonID = md->md_DaemonID;
         d->changed = TRUE;
+        mdnsRegAnswerLocal(md, MDNS_REFLECT_DISCOVERY, NULL);
         for (i = 0; i < DISC_VIEWS; i++) {
             const struct DiscoveryView *v = &d->views[i];
 
-            if (!s->resolve && v->present && same_key(s->key, v->key + v->key[0] + 1)) {
+            if (!s->resolve && v->present && same_key(s->key,
+                    v->type ? services_key : v->key + v->key[0] + 1)) {
                 struct MDNSDiscoveryEvent event = v->event;
 
                 event.de_Code = MEVENT_ADD;
-                enqueue(s, &event);
+                enqueue(md, s, &event);
             }
         }
         return MDNS_OK;
@@ -1147,7 +1258,7 @@ void mdnsDiscoveryReset(struct MDNSDaemon *md)
     }
     for (i = 0; i < DISC_VIEWS; i++) {
         if (d->views[i].present) {
-            notify(d, &d->views[i], MEVENT_REMOVE);
+            notify(md, &d->views[i], MEVENT_REMOVE);
         }
     }
     memset(d->records, 0, sizeof(d->records));

@@ -67,18 +67,24 @@ else
 fi
 AC_MSG_RESULT($target)
 
+# Record the build and source directories by their real paths, symlinks
+# resolved: TOP prefixes every target in the .d dependency files, and make
+# matches targets as strings, so a directory configured once through a
+# symlink and once directly would leave the old rules matching nothing.
 if test "$host_os" = "mingw32" ; then
     PWDCMD="pwd -W"
+else
+    PWDCMD="pwd -P"
 fi
 
 # Don't know where else to put this...
 AC_MSG_CHECKING([building AROS in])
-AROS_BUILDDIR=`${PWDCMD-pwd}`
-AROS_BUILDDIR_UNIX=${PWD}
+AROS_BUILDDIR=`${PWDCMD}`
+AROS_BUILDDIR_UNIX=`pwd -P`
 AC_MSG_RESULT($AROS_BUILDDIR)
 
 AC_MSG_CHECKING([AROS source in])
-srcpwd=`cd ${srcdir} ; ${PWDCMD-pwd}`
+srcpwd=`cd -P ${srcdir} ; ${PWDCMD}`
 SRCDIR=${srcpwd}
 AC_MSG_RESULT($SRCDIR)
 
@@ -2213,6 +2219,11 @@ case "$target_os" in
                 PLATFORM_EXECSMP="#define __AROSPLATFORM_SMP__"
                 aros_target_cpu="riscv64"
                 aros_object_format="riscv64elf_aros"
+                case "$aros_target_variant" in
+                    smp)
+                        ENABLE_EXECSMP="#define __AROSEXEC_SMP__"
+                    ;;
+                esac
                 ;;
             *riscv*)
                 aros_target_cpu="riscv"
@@ -3100,7 +3111,7 @@ fi
 AC_MSG_RESULT($aros_target_guitheme)
 
 AC_MSG_CHECKING([which version of mesa to build ...])
-AC_ARG_WITH(mesagl,AS_HELP_STRING([--with-mesagl=family],[Which version of MesaGL to build (defaults to 26.0.0)]),aros_mesagl="$withval",aros_mesagl="26.0.0")
+AC_ARG_WITH(mesagl,AS_HELP_STRING([--with-mesagl=family],[Which version of MesaGL to build (defaults to 26.2.5)]),aros_mesagl="$withval",aros_mesagl="26.2.5")
 AC_MSG_RESULT($aros_mesagl)
 aros_target_options+="$export_newline""# Enable MesaGL$export_newline""OPT_MESAGL                    := $aros_mesagl$export_newline"
 

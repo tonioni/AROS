@@ -134,7 +134,7 @@ txt_data(const struct MDNSRegisteredService *rs, UBYTE *data, LONG size)
 static BOOL
 reply_legacy(const struct MDNSDaemon *md)
 {
-    return md->md_ReplyAddr != 0 && md->md_ReplyLegacy;
+    return mdnsReplyIsUnicast(md) && md->md_ReplyLegacy;
 }
 
 static ULONG
@@ -147,7 +147,10 @@ reply_ttl(const struct MDNSDaemon *md, ULONG ttl)
 static void
 reply_to_asker(struct MDNSDaemon *md, struct MDNSQuestion *q, BOOL legacy)
 {
+    md->md_ReplyFamily = md->md_QueryFamily != 0 ?
+        md->md_QueryFamily : AF_INET;
     md->md_ReplyAddr = md->md_QueryAddr;
+    md->md_ReplyAddr6 = md->md_QueryAddr6;
     md->md_ReplyPort = legacy ? md->md_QueryPort : MDNS_DNS_PORT;
     md->md_ReplyLegacy = legacy;
     md->md_ReplyQuestion = q;
@@ -156,7 +159,9 @@ reply_to_asker(struct MDNSDaemon *md, struct MDNSQuestion *q, BOOL legacy)
 static void
 reply_to_group(struct MDNSDaemon *md)
 {
+    md->md_ReplyFamily = 0;
     md->md_ReplyAddr = 0;
+    memset(&md->md_ReplyAddr6, 0, sizeof(md->md_ReplyAddr6));
     md->md_ReplyPort = 0;
     md->md_ReplyLegacy = FALSE;
     md->md_ReplyQuestion = NULL;
@@ -228,10 +233,99 @@ service_append(struct MDNSDaemon *md, const struct MDNSRegisteredService *rs,
             return FALSE;
         }
     }
+    if (!rs->rs_Proxy && withAddr && !goodbye &&
+        !IN6_IS_ADDR_UNSPECIFIED(&md->md_Ifs[ifindex].mi_Addr6)) {
+        char target[256];
+
+        target_fqdn(md, rs, target, (LONG)sizeof(target));
+        mdnsAddr6Data(&md->md_Ifs[ifindex].mi_Addr6, data);
+        if (mdnsAppendRecord(pkt, MDNS_RESPONSE_MAX, &pos, &ancount, target,
+                DNS_TYPE_AAAA, unique, reply_ttl(md, MDNS_TTL_HOST), data,
+                16) != 0) {
+            return FALSE;
+        }
+    }
 
     *posp = pos;
     *ancountp = ancount;
     return TRUE;
+}
+
+/* One local type-enumeration record. A type is withdrawn only after its last
+ * announced registration is gone. */
+static void
+type_reflect(struct MDNSDaemon *md, const struct MDNSRegisteredService *rs,
+    BOOL goodbye, LONG ifindex, UWORD consumers, APTR queryHandle)
+{
+    UBYTE *pkt = md->md_TxBuf;
+    struct MDNSHeader *hdr = (struct MDNSHeader *)pkt;
+    char type[256];
+    UBYTE target[256];
+    LONG pos, targetlen;
+    UWORD ancount = 0;
+
+    if (goodbye) {
+        struct Node *n;
+
+        FOR_SERVICES(md, n) {
+            const struct MDNSRegisteredService *other =
+                (const struct MDNSRegisteredService *)n;
+
+            if (other != rs && other->rs_State == MDNS_NAME_ANNOUNCED &&
+                Stricmp(other->rs_Type, rs->rs_Type) == 0) {
+                return;
+            }
+        }
+    }
+    type_fqdn(rs, type, (LONG)sizeof(type));
+    if (mdnsNameToWire(type, target, (LONG)sizeof(target), &targetlen) != 0) {
+        return;
+    }
+    pos = mdnsResponseBegin(md, pkt);
+    if (mdnsAppendRecord(pkt, MDNS_RESPONSE_MAX, &pos, &ancount,
+            MDNS_TYPE_SERVICES, DNS_TYPE_PTR, DNS_CLASS_IN,
+            reply_ttl(md, goodbye ? 0 : MDNS_TTL_OTHER), target,
+            (UWORD)targetlen) != 0) {
+        return;
+    }
+    hdr->ancount = htons(ancount);
+    mdnsReflectPacket(md, pkt, pos, ifindex, consumers, queryHandle);
+}
+
+static void
+service_reflect(struct MDNSDaemon *md, struct MDNSRegisteredService *rs,
+    BOOL goodbye, LONG ifindex, UWORD consumers, APTR queryHandle)
+{
+    UBYTE *pkt = md->md_TxBuf;
+    struct MDNSHeader *hdr = (struct MDNSHeader *)pkt;
+    LONG pos = mdnsResponseBegin(md, pkt);
+    UWORD ancount = 0;
+
+    if (service_append(md, rs, goodbye, ifindex, pkt, &pos, &ancount,
+            TRUE)) {
+        hdr->ancount = htons(ancount);
+        mdnsReflectPacket(md, pkt, pos, ifindex, consumers, queryHandle);
+        type_reflect(md, rs, goodbye, ifindex, consumers, queryHandle);
+    }
+}
+
+void
+mdnsRegAnswerLocal(struct MDNSDaemon *md, UWORD consumers, APTR queryHandle)
+{
+    struct Node *n;
+    LONG i;
+
+    FOR_SERVICES(md, n) {
+        struct MDNSRegisteredService *rs =
+            (struct MDNSRegisteredService *)n;
+
+        if (rs->rs_State != MDNS_NAME_ANNOUNCED) {
+            continue;
+        }
+        for (i = 0; i < md->md_IfCount; i++) {
+            service_reflect(md, rs, FALSE, i, consumers, queryHandle);
+        }
+    }
 }
 
 /* One service's records as a response of their own, to the interface a
@@ -255,12 +349,27 @@ service_send(struct MDNSDaemon *md, struct MDNSRegisteredService *rs,
         if (service_append(md, rs, goodbye, i, pkt, &pos, &ancount, TRUE)) {
             hdr->ancount = htons(ancount);
             mdnsNetSendOn(md, i, pkt, pos);
-            if (md->md_ReplyAddr == 0 && !goodbye) {
+            if (!mdnsReplyIsUnicast(md) && !goodbye) {
                 rs->rs_Multicast = mdnsNow();
+                rs->rs_MulticastTick[i] = mdnsTicks();
+            }
+            if (!mdnsReplyIsUnicast(md)) {
+                mdnsReflectPacket(md, pkt, pos, i,
+                    MDNS_REFLECT_DISCOVERY | MDNS_REFLECT_QUERY, NULL);
+                type_reflect(md, rs, goodbye, i,
+                    MDNS_REFLECT_DISCOVERY | MDNS_REFLECT_QUERY, NULL);
             }
         }
     }
 }
+
+static BOOL
+sent_recently(ULONG sent, ULONG now)
+{
+    return sent != 0 && (LONG)(now - sent) < 50;
+}
+
+static void types_send(struct MDNSDaemon *md, LONG ifindex, BOOL multicast);
 
 /*
  * Answers to browse questions are not sent at once. A PTR record is shared:
@@ -284,6 +393,32 @@ answer_delay(const struct MDNSDaemon *md)
     return 2 + ((seed >> 16) % 5);
 }
 
+#define ANSWER_FAMILY4 1
+#define ANSWER_FAMILY6 2
+
+static UWORD
+answer_family(const struct MDNSDaemon *md)
+{
+    return md->md_SendFamily == AF_INET6 ? ANSWER_FAMILY6 : ANSWER_FAMILY4;
+}
+
+static void
+send_delayed(struct MDNSDaemon *md, LONG ifindex, const UBYTE *pkt, LONG length,
+    UWORD families)
+{
+    UWORD saved = md->md_SendFamily;
+
+    if (families & ANSWER_FAMILY4) {
+        md->md_SendFamily = AF_INET;
+        mdnsNetSendOn(md, ifindex, pkt, length);
+    }
+    if (families & ANSWER_FAMILY6) {
+        md->md_SendFamily = AF_INET6;
+        mdnsNetSendOn(md, ifindex, pkt, length);
+    }
+    md->md_SendFamily = saved;
+}
+
 static void
 answers_flush(struct MDNSDaemon *md, ULONG now)
 {
@@ -291,6 +426,7 @@ answers_flush(struct MDNSDaemon *md, ULONG now)
     struct MDNSHeader *hdr = (struct MDNSHeader *)pkt;
     struct Node *n;
     BOOL due = FALSE;
+    BOOL types = md->md_TypesAnswerTick != 0;
     LONG i;
 
     md->md_AnswerPending = FALSE;
@@ -308,12 +444,18 @@ answers_flush(struct MDNSDaemon *md, ULONG now)
             md->md_AnswerPending = TRUE;
         }
     }
+    if (types && (LONG)(now - md->md_TypesAnswerTick) >= 0) {
+        due = TRUE;
+    } else if (types) {
+        md->md_AnswerPending = TRUE;
+    }
     if (!due) {
         return;
     }
     for (i = 0; i < md->md_IfCount; i++) {
         LONG pos = (LONG)sizeof(struct MDNSHeader);
         UWORD ancount = 0;
+        UWORD families = 0;
         BOOL addrDone = FALSE;
 
         mdnsInitHeader(hdr, DNS_FLAG_QR | DNS_FLAG_AA, 0);
@@ -322,20 +464,23 @@ answers_flush(struct MDNSDaemon *md, ULONG now)
                 (struct MDNSRegisteredService *)n;
 
             if (rs->rs_AnswerTick == 0 ||
-                (rs->rs_AnswerIf >= 0 && rs->rs_AnswerIf != i)) {
+                (rs->rs_AnswerIf >= 0 && rs->rs_AnswerIf != i) ||
+                sent_recently(rs->rs_MulticastTick[i], now)) {
                 continue;
             }
+            families |= rs->rs_AnswerFamilies;
             /* the host's address once; a stand-in's host has its own */
             if (!service_append(md, rs, FALSE, i, pkt, &pos, &ancount,
                     rs->rs_Proxy || !addrDone)) {
                 /* full: send what there is and start another */
                 if (ancount != 0) {
                     hdr->ancount = htons(ancount);
-                    mdnsNetSendOn(md, i, pkt, pos);
+                    send_delayed(md, i, pkt, pos, families);
                 }
                 mdnsInitHeader(hdr, DNS_FLAG_QR | DNS_FLAG_AA, 0);
                 pos = (LONG)sizeof(struct MDNSHeader);
                 ancount = 0;
+                families = rs->rs_AnswerFamilies;
                 addrDone = FALSE;
                 if (!service_append(md, rs, FALSE, i, pkt, &pos, &ancount,
                         TRUE)) {
@@ -345,20 +490,39 @@ answers_flush(struct MDNSDaemon *md, ULONG now)
             if (!rs->rs_Proxy) {
                 addrDone = TRUE;
             }
+            rs->rs_Multicast = mdnsNow();
+            rs->rs_MulticastTick[i] = now;
         }
         if (ancount != 0) {
             hdr->ancount = htons(ancount);
-            mdnsNetSendOn(md, i, pkt, pos);
+            send_delayed(md, i, pkt, pos, families);
+        }
+        if (types && (md->md_TypesAnswerIf < 0 ||
+                md->md_TypesAnswerIf == i)) {
+            UWORD saved = md->md_SendFamily;
+
+            if (md->md_TypesAnswerFamilies ==
+                    (ANSWER_FAMILY4 | ANSWER_FAMILY6)) {
+                md->md_SendFamily = 0;
+                types_send(md, i, TRUE);
+            } else if (md->md_TypesAnswerFamilies & ANSWER_FAMILY4) {
+                md->md_SendFamily = AF_INET;
+                types_send(md, i, TRUE);
+            } else if (md->md_TypesAnswerFamilies & ANSWER_FAMILY6) {
+                md->md_SendFamily = AF_INET6;
+                types_send(md, i, TRUE);
+            }
+            md->md_SendFamily = saved;
         }
     }
     FOR_SERVICES(md, n) {
         struct MDNSRegisteredService *rs = (struct MDNSRegisteredService *)n;
 
-        if (rs->rs_AnswerTick != 0) {
-            rs->rs_Multicast = mdnsNow();
-        }
         rs->rs_AnswerTick = 0;
+        rs->rs_AnswerFamilies = 0;
     }
+    md->md_TypesAnswerTick = 0;
+    md->md_TypesAnswerFamilies = 0;
     md->md_AnswerPending = FALSE;
 }
 
@@ -410,7 +574,12 @@ mdnsRegRestartAll(struct MDNSDaemon *md)
         rs->rs_Step = 0;
         rs->rs_NextTick = mdnsTicks();
         rs->rs_AnswerTick = 0;
+        rs->rs_AnswerFamilies = 0;
+        memset(rs->rs_MulticastTick, 0, sizeof(rs->rs_MulticastTick));
+        memset(rs->rs_TypeTick, 0, sizeof(rs->rs_TypeTick));
     }
+    md->md_TypesAnswerTick = 0;
+    md->md_TypesAnswerFamilies = 0;
     md->md_AnswerPending = FALSE;
 }
 
@@ -786,16 +955,34 @@ mdnsRegTick(struct MDNSDaemon *md)
     return probing;
 }
 
-/* Answers "which service types are there" (RFC 6763 section 9) with one
- * PTR record per type. */
+/* Marks every registration of one type. If its first registration goes away,
+ * another one must still remember when their shared type PTR last went out. */
 static void
-types_send(struct MDNSDaemon *md)
+type_sent(struct MDNSDaemon *md, const char *type, LONG ifindex, ULONG now)
+{
+    struct Node *n;
+
+    FOR_SERVICES(md, n) {
+        struct MDNSRegisteredService *rs = (struct MDNSRegisteredService *)n;
+
+        if (Stricmp(rs->rs_Type, type) == 0) {
+            rs->rs_TypeTick[ifindex] = now;
+        }
+    }
+}
+
+/* Answers "which service types are there" (RFC 6763 section 9) with one
+ * PTR record per type. A multicast answer is confined to ifindex and leaves
+ * out records that were multicast there less than a second ago. */
+static void
+types_send(struct MDNSDaemon *md, LONG ifindex, BOOL multicast)
 {
     UBYTE *pkt = md->md_TxBuf;
     struct MDNSHeader *hdr = (struct MDNSHeader *)pkt;
     struct Node *n;
     LONG pos = mdnsResponseBegin(md, pkt);
     UWORD ancount = 0;
+    ULONG now = mdnsTicks();
 
     FOR_SERVICES(md, n) {
         const struct MDNSRegisteredService *rs =
@@ -806,6 +993,9 @@ types_send(struct MDNSDaemon *md)
         LONG targetlen;
 
         if (rs->rs_State != MDNS_NAME_ANNOUNCED) {
+            continue;
+        }
+        if (multicast && sent_recently(rs->rs_TypeTick[ifindex], now)) {
             continue;
         }
         /* once per type */
@@ -823,16 +1013,38 @@ types_send(struct MDNSDaemon *md)
         }
         type_fqdn(rs, type, (LONG)sizeof(type));
         if (mdnsNameToWire(type, target, (LONG)sizeof(target),
-                &targetlen) == 0) {
+                &targetlen) == 0 &&
             mdnsAppendRecord(pkt, (LONG)MDNS_MAX_PACKET, &pos, &ancount,
                 MDNS_TYPE_SERVICES, DNS_TYPE_PTR, DNS_CLASS_IN,
-                reply_ttl(md, MDNS_TTL_OTHER), target, (UWORD)targetlen);
+                reply_ttl(md, MDNS_TTL_OTHER), target,
+                (UWORD)targetlen) == 0 && multicast) {
+            type_sent(md, rs->rs_Type, ifindex, now);
         }
     }
     if (ancount != 0) {
         hdr->ancount = htons(ancount);
-        mdnsNetSendAll(md, pkt, pos);
+        if (multicast) {
+            mdnsNetSendOn(md, ifindex, pkt, pos);
+        } else {
+            mdnsNetSendAll(md, pkt, pos);
+        }
     }
+}
+
+static void
+types_schedule(struct MDNSDaemon *md)
+{
+    if (md->md_TypesAnswerTick == 0) {
+        md->md_TypesAnswerTick = mdnsTicks() + answer_delay(md);
+        if (md->md_TypesAnswerTick == 0) {
+            md->md_TypesAnswerTick = 1;
+        }
+        md->md_TypesAnswerIf = md->md_SendIf;
+    } else if (md->md_TypesAnswerIf != md->md_SendIf) {
+        md->md_TypesAnswerIf = -1;
+    }
+    md->md_TypesAnswerFamilies |= answer_family(md);
+    md->md_AnswerPending = TRUE;
 }
 
 /*
@@ -841,29 +1053,41 @@ types_send(struct MDNSDaemon *md)
  * once for one query packet, always with all of its records.
  *
  * A question from another port than 5353 comes from a resolver that speaks
- * plain DNS: it gets its answer back alone, at once (section 6.7). A
- * question with the unicast-response bit is answered to the asker alone
- * when the group has had the records not long ago, and goes to the group
- * otherwise (section 5.4).
+ * plain DNS: it gets the matching services together in an answer back to
+ * it alone, at once (section 6.7). A question with the unicast-response bit
+ * is answered to the asker alone when the group has had the records not
+ * long ago, and goes to the group otherwise (section 5.4).
  */
 void
 mdnsRegHandleQuery(struct MDNSDaemon *md, struct MDNSQuestion *q,
     const struct MDNSKnownAnswer *known, LONG knownCount)
 {
+    UBYTE *pkt = md->md_TxBuf;
+    struct MDNSHeader *hdr = (struct MDNSHeader *)pkt;
     struct Node *n;
     BOOL any = q->qtype == DNS_TYPE_ANY;
     BOOL legacy = md->md_QueryPort != MDNS_DNS_PORT;
     BOOL direct = !legacy && (q->qclass & DNS_QU_BIT) != 0;
+    BOOL legacyAddrDone = FALSE;
+    LONG legacyPos = 0;
+    UWORD legacyAnswers = 0;
     ULONG now = mdnsNow();
 
     if ((any || q->qtype == DNS_TYPE_PTR) &&
         Stricmp(q->qname, MDNS_TYPE_SERVICES) == 0) {
         if (legacy) {
             reply_to_asker(md, q, TRUE);
+            types_send(md, md->md_SendIf, FALSE);
+            reply_to_group(md);
+        } else {
+            types_schedule(md);
         }
-        types_send(md);
-        reply_to_group(md);
         return;
+    }
+
+    if (legacy) {
+        reply_to_asker(md, q, TRUE);
+        legacyPos = mdnsResponseBegin(md, pkt);
     }
 
     FOR_SERVICES(md, n) {
@@ -914,11 +1138,31 @@ mdnsRegHandleQuery(struct MDNSDaemon *md, struct MDNSQuestion *q,
             continue;
         }
         rs->rs_Answered = md->md_PacketSerial;
-        if (legacy || (direct && rs->rs_Multicast != 0 &&
-                now - rs->rs_Multicast <= MDNS_UNICAST_SECONDS)) {
+        if (legacy) {
+            LONG ifindex = md->md_SendIf >= 0 ? md->md_SendIf : 0;
+
+            if (!service_append(md, rs, FALSE, ifindex, pkt, &legacyPos,
+                    &legacyAnswers, rs->rs_Proxy || !legacyAddrDone)) {
+                if (legacyAnswers != 0) {
+                    hdr->ancount = htons(legacyAnswers);
+                    mdnsNetSendOn(md, ifindex, pkt, legacyPos);
+                }
+                legacyPos = mdnsResponseBegin(md, pkt);
+                legacyAnswers = 0;
+                legacyAddrDone = FALSE;
+                if (!service_append(md, rs, FALSE, ifindex, pkt, &legacyPos,
+                        &legacyAnswers, TRUE)) {
+                    continue;
+                }
+            }
+            if (!rs->rs_Proxy) {
+                legacyAddrDone = TRUE;
+            }
+        } else if (direct && rs->rs_Multicast != 0 &&
+                now - rs->rs_Multicast <= MDNS_UNICAST_SECONDS) {
             /* to the asker alone, and at once: nobody else is waiting to
              * answer on a channel of two */
-            reply_to_asker(md, q, legacy);
+            reply_to_asker(md, q, FALSE);
             service_send(md, rs, FALSE);
             reply_to_group(md);
         } else if (shared) {
@@ -932,11 +1176,20 @@ mdnsRegHandleQuery(struct MDNSDaemon *md, struct MDNSQuestion *q,
             } else if (rs->rs_AnswerIf != md->md_SendIf) {
                 rs->rs_AnswerIf = -1;
             }
+            rs->rs_AnswerFamilies |= answer_family(md);
             md->md_AnswerPending = TRUE;
         } else {
             /* a question for this one name: nobody else answers it */
             service_send(md, rs, FALSE);
         }
+    }
+    if (legacy) {
+        if (legacyAnswers != 0) {
+            hdr->ancount = htons(legacyAnswers);
+            mdnsNetSendOn(md, md->md_SendIf >= 0 ? md->md_SendIf : 0,
+                pkt, legacyPos);
+        }
+        reply_to_group(md);
     }
 }
 

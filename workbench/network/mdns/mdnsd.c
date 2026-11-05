@@ -21,12 +21,12 @@
 #include <exec/ports.h>
 #include <dos/dos.h>
 #include <string.h>
+#include <sys/socket.h>
 
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <proto/bsdsocket.h>
 #include <libraries/bsdsocket.h>
-#include <sys/socket.h>
 #include <netinet/in.h>
 
 #include "mdnsd.h"
@@ -65,18 +65,23 @@ mdnsTicks(void)
 static void
 net_down(struct MDNSDaemon *md)
 {
+    struct Library *SocketBase = md->md_SocketBase;
+
     mdnsDiscoveryReset(md);
+    mdnsQueryReset(md);
     mdnsRegGoodbyeAll(md);
     mdnsHostGoodbye(md);
     mdnsNetClose(md);
-    if (md->md_SocketBase != NULL) {
-        CloseLibrary(md->md_SocketBase);
+    if (SocketBase != NULL) {
+        SocketBaseTags(SBTM_SETVAL(SBTC_SIG_ADDRESS_CHANGE_MASK), 0,
+            TAG_END);
+        CloseLibrary(SocketBase);
         md->md_SocketBase = NULL;
     }
 }
 
 static void
-net_up(struct MDNSDaemon *md)
+net_up(struct MDNSDaemon *md, ULONG addressMask)
 {
     struct Library *SocketBase;
 
@@ -90,12 +95,14 @@ net_up(struct MDNSDaemon *md)
             SBTM_SETVAL(SBTC_ERRNOPTR(sizeof(daemonErrno))),
             (IPTR)&daemonErrno,
             SBTM_SETREF(SBTC_LOGTAGPTR), (IPTR)"mdnsd",
+            SBTM_SETVAL(SBTC_SIG_ADDRESS_CHANGE_MASK), addressMask,
             TAG_END);
     }
     /* An interface came, went or changed its address: the name is asked
      * for again with the addresses as they are now. */
     if (mdnsNetRescan(md)) {
         mdnsDiscoveryReset(md);
+        mdnsQueryReset(md);
         mdnsHostRestart(md);
         mdnsRegRestartAll(md);
     }
@@ -108,12 +115,9 @@ static ULONG
 wait_and_receive(struct MDNSDaemon *md, ULONG sigmask, BOOL probing)
 {
     struct Library *SocketBase = md->md_SocketBase;
-    struct sockaddr_in from;
     struct timeval tv;
-    socklen_t fromlen;
     fd_set readfds;
-    LONG i, sock, top = -1;
-    int got;
+    LONG i, top = -1;
 
     if (SocketBase == NULL) {
         /* Between "reconfigure begin" and "end" there is no stack to ask. */
@@ -124,10 +128,19 @@ wait_and_receive(struct MDNSDaemon *md, ULONG sigmask, BOOL probing)
     tv.tv_sec = (probing || md->md_AnswerPending) ? 0 : 1;
     tv.tv_usec = md->md_AnswerPending ? 20000 : probing ? 250000 : 0;
     for (i = 0; i < md->md_IfCount; i++) {
-        sock = md->md_Ifs[i].mi_Socket;
-        FD_SET(sock, &readfds);
-        if (sock > top) {
-            top = sock;
+        LONG sock = md->md_Ifs[i].mi_Socket;
+
+        if (sock >= 0) {
+            FD_SET(sock, &readfds);
+            if (sock > top) {
+                top = sock;
+            }
+        }
+    }
+    if (md->md_Socket6 >= 0) {
+        FD_SET(md->md_Socket6, &readfds);
+        if (md->md_Socket6 > top) {
+            top = md->md_Socket6;
         }
     }
     if (WaitSelect(top + 1, top >= 0 ? &readfds : NULL, NULL, NULL, &tv,
@@ -136,21 +149,82 @@ wait_and_receive(struct MDNSDaemon *md, ULONG sigmask, BOOL probing)
     }
 
     for (i = 0; i < md->md_IfCount; i++) {
-        sock = md->md_Ifs[i].mi_Socket;
-        if (!FD_ISSET(sock, &readfds)) {
-            continue;
+        LONG sock = md->md_Ifs[i].mi_Socket;
+
+        if (sock >= 0 && FD_ISSET(sock, &readfds)) {
+            struct sockaddr_in from;
+            socklen_t fromlen = sizeof(from);
+            int got = recvfrom(sock, (char *)md->md_RxBuf, MDNS_MAX_PACKET,
+                0, (struct sockaddr *)&from, &fromlen);
+
+            if (got > 0) {
+                md->md_RxPackets++;
+                md->md_SendIf = i;
+                md->md_SendFamily = AF_INET;
+                mdnsHandlePacket(md, md->md_RxBuf, (LONG)got,
+                    (ULONG)ntohl((unsigned long)from.sin_addr.s_addr),
+                    (UWORD)ntohs(from.sin_port));
+                md->md_SendIf = -1;
+                md->md_SendFamily = 0;
+            }
         }
-        fromlen = sizeof(from);
-        got = recvfrom(sock, (char *)md->md_RxBuf, MDNS_MAX_PACKET, 0,
-            (struct sockaddr *)&from, &fromlen);
+    }
+    if (md->md_Socket6 >= 0 && FD_ISSET(md->md_Socket6, &readfds)) {
+        union {
+            struct cmsghdr align;
+            UBYTE data[CMSG_SPACE(sizeof(struct in6_pktinfo))];
+        } control;
+        struct sockaddr_in6 from6;
+        struct in6_pktinfo packetInfo;
+        struct msghdr message;
+        struct iovec vector;
+        BOOL havePacketInfo = FALSE;
+        int got;
+
+        memset(&message, 0, sizeof(message));
+        memset(&from6, 0, sizeof(from6));
+        vector.iov_base = md->md_RxBuf;
+        vector.iov_len = MDNS_MAX_PACKET;
+        message.msg_name = &from6;
+        message.msg_namelen = sizeof(from6);
+        message.msg_iov = &vector;
+        message.msg_iovlen = 1;
+        message.msg_control = &control;
+        message.msg_controllen = sizeof(control);
+        got = recvmsg((int)md->md_Socket6, &message, 0);
+
         if (got > 0) {
+            struct cmsghdr *header;
+
+            for (header = CMSG_FIRSTHDR(&message); header != NULL;
+                    header = CMSG_NXTHDR(&message, header)) {
+                if (header->cmsg_level == IPPROTO_IPV6 &&
+                    header->cmsg_type == IPV6_PKTINFO &&
+                    header->cmsg_len >=
+                        CMSG_LEN(sizeof(struct in6_pktinfo))) {
+                    memcpy(&packetInfo, CMSG_DATA(header),
+                        sizeof(packetInfo));
+                    havePacketInfo = TRUE;
+                    break;
+                }
+            }
+        }
+
+        for (i = 0; havePacketInfo && i < md->md_IfCount; i++) {
+            if (packetInfo.ipi6_ifindex == md->md_Ifs[i].mi_Index) {
+                break;
+            }
+        }
+        if (got > 0 && havePacketInfo && i < md->md_IfCount) {
             md->md_RxPackets++;
-            /* what this packet causes to be sent goes back to its link */
+            /* What this packet causes to be sent goes back to its link
+             * and, for unicast, its address family. */
             md->md_SendIf = i;
-            mdnsHandlePacket(md, md->md_RxBuf, (LONG)got,
-                (ULONG)ntohl((unsigned long)from.sin_addr.s_addr),
-                (UWORD)ntohs(from.sin_port));
+            md->md_SendFamily = AF_INET6;
+            mdnsHandlePacket6(md, md->md_RxBuf, (LONG)got,
+                &from6.sin6_addr, (UWORD)ntohs(from6.sin6_port));
             md->md_SendIf = -1;
+            md->md_SendFamily = 0;
         }
     }
     return sigmask;
@@ -166,6 +240,8 @@ main(void)
     struct MsgPort *port;
     ULONG portmask;
     ULONG lastScan = 0, lastReap = 0;
+    ULONG addressMask = 0;
+    BYTE addressSignal = -1;
     BOOL running = TRUE, probing = FALSE;
 
     /* One responder owns the host's names. */
@@ -178,6 +254,7 @@ main(void)
     }
 
     md->md_Socket = -1;
+    md->md_Socket6 = -1;
     md->md_SendIf = -1;
     md->md_NextHandle = 1;
     md->md_DaemonID = GetETaskID(FindTask(NULL));
@@ -203,14 +280,18 @@ main(void)
     /* Without the service registry, for example when started by hand, it
      * still runs and Ctrl-C stops it. */
     mdnsdServiceOpen(&sig);
-    net_up(md);
+    addressSignal = AllocSignal(-1);
+    if (addressSignal >= 0) {
+        addressMask = 1UL << addressSignal;
+    }
+    net_up(md, addressMask);
     port->mp_Node.ln_Name = (STRPTR)MDNS_IPC_PORT;
     AddPort(port);
 
     while (running) {
         ULONG got = wait_and_receive(md,
             portmask | sig.ms_Stop | sig.ms_Begin | sig.ms_End |
-            SIGBREAKF_CTRL_C, probing);
+            addressMask | SIGBREAKF_CTRL_C, probing);
 
         if (got & (sig.ms_Stop | SIGBREAKF_CTRL_C)) {
             running = FALSE;
@@ -225,11 +306,11 @@ main(void)
         if (got & sig.ms_Begin) {
             net_down(md);
         }
-        if ((got & sig.ms_End) ||
+        if ((got & (sig.ms_End | addressMask)) ||
             mdnsNow() - lastScan >= MDNSD_RESCAN_SECONDS) {
             lastScan = mdnsNow();
             if (md->md_SocketBase != NULL || (got & sig.ms_End)) {
-                net_up(md);
+                net_up(md, addressMask);
             }
         }
 
@@ -244,6 +325,7 @@ main(void)
         }
 
         mdnsDiscoveryTick(md);
+        mdnsQueryTick(md);
         probing = FALSE;
         if (running && md->md_Socket >= 0) {
             /* the host's name first: no service is announced before it */
@@ -258,6 +340,7 @@ main(void)
      * public: a client that cannot find the port any more never waits for
      * one. Messages still queued are not acted on, so none is lent again. */
     mdnsDiscoveryCancel(md);
+    mdnsQueryCancel(md);
 
     /* No client may find the port any more; whoever already sent is told
      * that mdnsd is gone. */
@@ -272,7 +355,11 @@ main(void)
     net_down(md);
     mdnsRegFree(md);
     mdnsDiscoveryFree(md);
+    mdnsQueryFree(md);
     mdnsdServiceClose();
+    if (addressSignal >= 0) {
+        FreeSignal(addressSignal);
+    }
     FreeMem(md->md_RxBuf, MDNS_MAX_PACKET);
     FreeMem(md->md_TxBuf, MDNS_MAX_PACKET);
     return RETURN_OK;

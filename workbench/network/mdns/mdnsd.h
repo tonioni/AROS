@@ -14,6 +14,8 @@
 #include <exec/lists.h>
 #include <exec/ports.h>
 #include <exec/tasks.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 
 #include <bonami/mdns.h>
 
@@ -26,8 +28,10 @@
 struct MDNSInterface
 {
     char    mi_Name[20];
+    ULONG   mi_Index;           /* stack interface index: link identity */
     ULONG   mi_Addr;            /* 0xAABBCCDD == A.B.C.D */
-    LONG    mi_Socket;
+    struct in6_addr mi_Addr6;   /* link-local address, network byte order */
+    LONG    mi_Socket;          /* IPv4, or -1 */
 };
 
 /* A name is asked for three times, 250 ms apart, before it is announced
@@ -67,9 +71,14 @@ struct MDNSRegisteredService
     ULONG           rs_Answered;    /* md_PacketSerial it last answered */
     ULONG           rs_Multicast;   /* mdnsNow() when its records last went
                                      * to the group */
+    ULONG           rs_MulticastTick[MDNS_IFS_MAX];
+                                    /* exact send tick on each interface */
+    ULONG           rs_TypeTick[MDNS_IFS_MAX];
+                                    /* the service-type PTR on each link */
     ULONG           rs_AnswerTick;  /* when an answer to a browse question
                                      * is due, or 0 for none */
     LONG            rs_AnswerIf;    /* to which interface, or -1 for all */
+    UWORD           rs_AnswerFamilies; /* pending AF_INET/AF_INET6 bit mask */
 };
 
 /* Known PTR answers retain their owner and remaining lifetime. */
@@ -81,6 +90,7 @@ struct MDNSKnownAnswer
 };
 
 struct MDNSDiscovery;
+struct MDNSQueryState;
 
 /* The daemon has one task and one of these. */
 struct MDNSDaemon
@@ -88,15 +98,22 @@ struct MDNSDaemon
     struct Library         *md_SocketBase;  /* opened by this task itself */
     LONG                    md_Socket;      /* the first interface's, or -1:
                                              * "is there a link at all" */
+    LONG                    md_Socket6;     /* shared IPv6 UDP socket, or -1 */
     struct MDNSInterface    md_Ifs[MDNS_IFS_MAX];
     LONG                    md_IfCount;
     LONG                    md_SendIf;      /* interface of the packet being
                                              * handled, or -1 */
+    UWORD                   md_SendFamily;  /* AF_INET/AF_INET6, or 0 */
+    UWORD                   md_SendPad;
     UBYTE                  *md_RxBuf;       /* MDNS_MAX_PACKET bytes each */
     UBYTE                  *md_TxBuf;
     ULONG                   md_HostAddr;    /* the first interface's */
     ULONG                   md_RxPackets;
     ULONG                   md_TxPackets;
+    ULONG                   md_RxAnswers;
+    ULONG                   md_DiscoveryRecords;
+    ULONG                   md_DiscoveryPTR;
+    ULONG                   md_DiscoveryNotify;
 
     char                    md_HostName[MDNS_MAX_HOST + 1];
                                             /* the name in use: the system's
@@ -113,27 +130,40 @@ struct MDNSDaemon
 
     /*
      * Where the answer being sent goes when it is not for the group: to
-     * the one who asked (RFC 6762 sections 5.4 and 6.7). md_ReplyAddr is 0
-     * for the group. md_ReplyLegacy: the question came from another port
+     * the one who asked (RFC 6762 sections 5.4 and 6.7). md_ReplyFamily is
+     * zero for the group. md_ReplyLegacy: the question came from another port
      * than 5353, from a resolver that knows plain DNS only, and the answer
      * repeats its ID and question, lives ten seconds at most and has no
      * cache-flush bit.
      */
+    UWORD                   md_ReplyFamily; /* AF_INET or AF_INET6; 0=group */
+    UWORD                   md_ReplyPad;
     ULONG                   md_ReplyAddr;   /* 0xAABBCCDD == A.B.C.D */
+    struct in6_addr         md_ReplyAddr6;
     UWORD                   md_ReplyPort;
     UWORD                   md_ReplyId;
     BOOL                    md_ReplyLegacy;
     struct MDNSQuestion    *md_ReplyQuestion;
+    UWORD                   md_QueryFamily; /* family of the query in hand */
+    UWORD                   md_QueryPad;
     ULONG                   md_QueryAddr;   /* who sent the query in hand */
+    struct in6_addr         md_QueryAddr6;
     UWORD                   md_QueryPort;
 
     struct MDNSDiscovery   *md_Discovery;
+    struct MDNSQueryState  *md_Query;
     ULONG                   md_DaemonID;
     struct MsgPort         *md_Port;        /* MDNS_IPC_PORT, the clients' */
     struct List             md_Services;    /* MDNSRegisteredService */
     ULONG                   md_NextHandle;
     ULONG                   md_PacketSerial; /* counts received queries */
     BOOL                    md_AnswerPending; /* an rs_AnswerTick is set */
+    ULONG                   md_TypesAnswerTick;
+                                            /* delayed type-enumeration reply */
+    LONG                    md_TypesAnswerIf;
+                                            /* its interface, or -1 for all */
+    UWORD                   md_TypesAnswerFamilies;
+                                            /* pending address-family mask */
 };
 
 /* Text of at most max characters: its length, and a copy that always ends
@@ -172,6 +202,20 @@ void mdnsDiscoveryRelease(struct MDNSDaemon *md, ULONG taskID);
 void mdnsDiscoveryCancel(struct MDNSDaemon *md);
 void mdnsDiscoveryFree(struct MDNSDaemon *md);
 
+/* mdns_query.c: generic record questions and their event queues. */
+LONG mdnsQueryMessage(struct MDNSDaemon *md, struct MDNSIPCMsg *msg);
+void mdnsQueryRecord(struct MDNSDaemon *md, const struct MDNSRecord *record,
+    const UBYTE *packet, LONG length);
+void mdnsQueryLocalRecord(struct MDNSDaemon *md,
+    const struct MDNSRecord *record, const UBYTE *packet, LONG length,
+    APTR handle);
+void mdnsQueryTick(struct MDNSDaemon *md);
+void mdnsQueryReset(struct MDNSDaemon *md);
+void mdnsQueryRelease(struct MDNSDaemon *md, ULONG owner);
+void mdnsQueryReap(struct MDNSDaemon *md);
+void mdnsQueryCancel(struct MDNSDaemon *md);
+void mdnsQueryFree(struct MDNSDaemon *md);
+
 /* mdnsd.c */
 ULONG mdnsNow(void);            /* seconds */
 ULONG mdnsTicks(void);          /* fiftieths of a second */
@@ -192,6 +236,7 @@ void mdnsdServiceClose(void);
 BOOL mdnsNetRescan(struct MDNSDaemon *md);
 void mdnsNetClose(struct MDNSDaemon *md);
 BOOL mdnsNetIsOwn(struct MDNSDaemon *md, ULONG addr);
+BOOL mdnsNetIsOwn6(struct MDNSDaemon *md, const struct in6_addr *addr);
 BOOL mdnsNetSendOn(struct MDNSDaemon *md, LONG index, const UBYTE *pkt,
     LONG pktlen);
 void mdnsNetSendAll(struct MDNSDaemon *md, const UBYTE *pkt, LONG pktlen);
@@ -207,11 +252,15 @@ void mdnsHostHandleProbe(struct MDNSDaemon *md,
 void mdnsHostHandleRecord(struct MDNSDaemon *md, const struct MDNSRecord *r);
 void mdnsHostFqdn(const struct MDNSDaemon *md, char *buf, LONG buflen);
 void mdnsAddrData(ULONG addr, UBYTE *data);
+void mdnsAddr6Data(const struct in6_addr *addr, UBYTE *data);
 LONG mdnsResponseBegin(struct MDNSDaemon *md, UBYTE *pkt);
+BOOL mdnsReplyIsUnicast(const struct MDNSDaemon *md);
 
 /* mdns_reg.c */
 LONG mdnsRegAdd(struct MDNSDaemon *md, struct MDNSIPCMsg *msg);
 LONG mdnsRegUpdate(struct MDNSDaemon *md, const struct MDNSIPCMsg *msg);
+void mdnsRegAnswerLocal(struct MDNSDaemon *md, UWORD consumers,
+    APTR queryHandle);
 void mdnsRegRemove(struct MDNSDaemon *md, const struct MDNSIPCMsg *msg);
 void mdnsRegRelease(struct MDNSDaemon *md, ULONG taskID);
 void mdnsRegFree(struct MDNSDaemon *md);
@@ -234,5 +283,11 @@ void mdnsClientReap(struct MDNSDaemon *md);
 /* mdns_packet.c */
 void mdnsHandlePacket(struct MDNSDaemon *md, const UBYTE *pkt, LONG pktlen,
     ULONG srcaddr, UWORD srcport);
+void mdnsHandlePacket6(struct MDNSDaemon *md, const UBYTE *pkt, LONG pktlen,
+    const struct in6_addr *srcaddr, UWORD srcport);
+#define MDNS_REFLECT_DISCOVERY  1
+#define MDNS_REFLECT_QUERY      2
+void mdnsReflectPacket(struct MDNSDaemon *md, const UBYTE *pkt, LONG pktlen,
+    LONG ifindex, UWORD consumers, APTR queryHandle);
 
 #endif /* MDNSD_MDNSD_H */

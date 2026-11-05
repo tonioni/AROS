@@ -63,7 +63,8 @@ BOOL CmdExamineObject(struct Handler *handler, struct Lock *lock,
    struct FileInfoBlock *info);
 BOOL CmdExamineFH(struct Handler *handler, struct Opening *opening,
    struct FileInfoBlock *info);
-BOOL CmdExamineNext(struct Handler *handler, struct FileInfoBlock *info);
+BOOL CmdExamineNext(struct Handler *handler, struct Lock *lock,
+   struct FileInfoBlock *info);
 BOOL CmdExamineAll(struct Handler *handler, struct Lock *lock,
    UBYTE *buffer, ULONG size, ULONG type, struct ExAllControl *control);
 VOID CmdExamineAllEnd(struct Handler *handler, struct Lock *lock,
@@ -99,6 +100,8 @@ BOOL AttemptDeleteObject(struct Handler *handler, struct Object *object,
    BOOL notify);
 VOID DeleteObject(struct Handler *handler, struct Object *object);
 struct Object *GetHardObject(struct Handler *handler, struct Lock *lock,
+   const TEXT *name, struct Object **parent);
+struct Object *GetObjectNoFollow(struct Handler *handler, struct Lock *lock,
    const TEXT *name, struct Object **parent);
 struct Object *GetObject(struct Handler *handler, struct Lock *lock,
    const TEXT *name, struct Object **parent, LONG *remainder_pos);

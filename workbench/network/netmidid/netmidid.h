@@ -16,7 +16,8 @@
  * send or close: on AROS those are macros of bsdsocket.library. */
 
 #include <netmidi/config.h>
-#include <rtpmidi/ports.h>
+#include <netmidi/limits.h>
+#include <netmidi/ports.h>
 #include "camd.h"
 #include "discovery.h"
 #include "network.h"
@@ -36,7 +37,13 @@
 
 /* The longest SysEx message the core hands a transport; each gathers
  * what it receives into a buffer at least this long. */
-#define NETMIDID_SYSEX_MAX 32768
+#define NETMIDID_SYSEX_MAX NETMIDI_SYSEX_MAX
+
+/* Retry from five seconds up to one minute; queue at most ten seconds
+ * ahead. All intervals use the runtime clock (10000 ticks per second). */
+#define NETMIDID_WANTED_FIRST_WAIT 50000u
+#define NETMIDID_WANTED_LONGEST_WAIT 600000u
+#define NETMIDID_QUEUE_HORIZON 100000u
 
 struct netmidid_transport;
 
@@ -52,12 +59,14 @@ struct netmidid {
     struct netmidi_network_runtime network;
     struct netmidi_camd_runtime camd;
     /* the ports of each driver, given to peers by name or as they come */
-    struct applemidi_ports ports[NETMIDI_CAMD_DRIVERS];
+    struct netmidi_ports ports[NETMIDI_CAMD_DRIVERS];
     /* which transport reads each socket */
     const struct netmidid_transport *socket_owner[NETMIDI_NETWORK_SOCKETS];
     /* what the system's mDNS service advertises for us: kept across a
        change of the configuration, which begins the rest anew */
     struct netmidi_discovery *discovery;
+    /* which transport is told what each search finds */
+    const struct netmidid_transport *browse_owner[NETMIDI_DISCOVERY_BROWSES];
     uint64_t published;         /* when the counts were last told */
 };
 
@@ -82,6 +91,9 @@ struct netmidid_transport {
     /* A turn of the loop: timers, retries and what is due. 1 when the
      * program has done what it was asked (never in the service). */
     int (*periodic)(struct netmidid *d, void *self, uint64_t now);
+    /* What one of its searches found or lost. */
+    void (*discovered)(struct netmidid *d, void *self,
+                       const struct netmidi_discovered *seen);
     /* A message a CAMD client sent to port (whole, SysEx checked): 0 when
      * it went to someone, or will at flush. */
     int (*send_midi)(struct netmidid *d, void *self, int port, const uint8_t *message,
@@ -124,5 +136,9 @@ int netmidid_port_take(struct netmidid *d, int driver, const uint8_t *name,
                        size_t name_length, int owner);
 void netmidid_port_release(struct netmidid *d, int driver, int owner);
 
+/* Looks for instances of type for the transport, which is told of each
+ * at discovered. What netmidi_discovery_browse returns. */
+int netmidid_browse(struct netmidid *d, const struct netmidid_transport *t,
+                    const char *type);
 
 #endif

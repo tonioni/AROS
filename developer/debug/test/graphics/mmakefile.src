@@ -7,25 +7,17 @@ FILES := screenppm \
     alphascreen \
     areatest2 \
     bltbitmapalpha \
-    blttemplatealpha \
-    CGXTest \
     copper \
-    getcybermapattr \
     gfx \
     gfxinfo \
     gfxtest \
     obtainpentest \
-    readpixelarray \
-    scalepixelarray \
+    planescreens \
     showvisregion \
     showvisshape \
-    testarrayops \
     textbug \
     truecolorpens \
-    weightamatch \
-    wpaaglobal \
-    writepixelarray \
-    writepixelarrayalpha
+    weightamatch
 
 EXEDIR := $(AROS_TESTS)/graphics
 
