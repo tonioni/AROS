@@ -72,9 +72,15 @@ struct BitmapData {
 	ULONG               pxflags;                /* VCGFX_PX_*, 0 = the screens' 32bpp */
 	UBYTE               videofmt;               /* vHidd_VideoFmt_NV12/I420, 0 = RGB */
 	UBYTE               colorspace;             /* vHidd_ColorSpace_* of a video bitmap */
+	UBYTE               colorrange;             /* vHidd_ColorRange_* of a video bitmap */
 	ULONG               planeoff[2];            /* Video: chroma plane offsets in a page */
 	ULONG               cpitch;                 /* Video: chroma bytes per row */
 	ULONG               modew, modeh;           /* Screen: its mode's display size */
+	struct vcgfx_dectgt *dectgt;                /* Decode target (vcgfx_decode.c) */
+	BOOL                flippending;            /* Scan-out: flipbuf still shown until fliptoken */
+	UBYTE               flipbuf;                /* Scan-out: the page a NoWait swap displaced */
+	ULONG               fliptoken;              /* vc4_hvs_latch_token() of that swap */
+	ULONG               fliptime;               /* and when, on the 1 MHz system timer */
 };
 
 #endif /* _VIDEOCOREGFX_BITMAP_H */

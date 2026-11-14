@@ -28,11 +28,6 @@
 #include "__dos64.h"
 #include "__upath.h"
 
-#ifdef errno
-#undef errno
-#endif
-#define errno (*(&((struct PosixCBase *)PosixCBase)->StdCBase->_errno))
-
 static int __fdlib_available(struct PosixCIntBase *PosixCBase)
 {
     if (PosixCBase->PosixCFDBase == NULL)
@@ -41,6 +36,11 @@ static int __fdlib_available(struct PosixCIntBase *PosixCBase)
     return PosixCBase->PosixCFDBase != NULL;
 }
 
+/*
+    errno is the calling thread's (__stdc_geterrnoptr()), which need not be
+    the errno of the stdc base this posixc base holds. While the library is
+    being opened StdCBase is not set yet and errno cannot be reached.
+*/
 static void __set_errno(struct PosixCIntBase *PosixCBase, int enval)
 {
     if (((struct PosixCBase *)PosixCBase)->StdCBase) {
@@ -782,8 +782,11 @@ int __init_fd(struct PosixCIntBase *PosixCBase)
         /* VFORK_PARENT use case - child manipulates file descriptors prior to calling exec* */
         int res = __copy_fdarray(pPosixCBase->fd_array, pPosixCBase->fd_slots);
 
-        if (pPosixCBase->flags & EXEC_PARENT)
-            /* EXEC_PARENT called through RunCommand which injected parameters to Input() */
+        if (res && (pPosixCBase->flags & EXEC_PARENT) &&
+            FD_SLOTS(PosixCBase) > STDIN_FILENO &&
+            FD_ARRAY(PosixCBase)[STDIN_FILENO] != NULL)
+            /* RunCommand injected parameters into Input(). An intentionally
+               closed stdin has no fcb to mark and must remain closed. */
             FD_ARRAY(PosixCBase)[STDIN_FILENO]->fcb->privflags |= _FCB_FLUSHONREAD;
 
         return res;

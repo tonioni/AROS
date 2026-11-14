@@ -46,11 +46,12 @@
 #include <netinet6/nd6.h>
 
 /* Forward declarations */
-struct rtentry *rtalloc1(struct sockaddr *, int);
 int ip6_output(void *, ...);
 
 #include <protos/netinet/in_cksum_protos.h>
 #include <protos/net/rtsock_protos.h>
+#include <protos/net/route_protos.h>
+#include <net/netcore_map.h>        /* always the last include */
 
 /* DAD queue - singly-linked list */
 static struct dadq *dadq_head = NULL;
@@ -557,7 +558,7 @@ nd6_na_input(struct mbuf *m, int off, int icmp6len)
 
         {
             struct timeval _tv;
-            GetSysTime(&_tv);
+            GetUpTime(&_tv);
             ln->ln_expire = _tv.tv_sec + ND6_REACHABLE_TIME / 1000;
         }
         if(ln->ln_router && !is_router)
@@ -593,7 +594,7 @@ nd6_na_input(struct mbuf *m, int off, int icmp6len)
             if(is_solicited) {
                 ln->ln_state = ND6_LLINFO_REACHABLE;
                 struct timeval _tv;
-                GetSysTime(&_tv);
+                GetUpTime(&_tv);
                 ln->ln_expire = _tv.tv_sec +
                                 ND6_REACHABLE_TIME / 1000;
             } else if(llchange) {
@@ -679,7 +680,7 @@ nd6_dad_start(struct in6_ifaddr *ia)
     dp->ns_ocount = 0;
 
     /* schedule first probe after a random delay (0-1s) */
-    GetSysTime(&_tv);
+    GetUpTime(&_tv);
     dp->timer = _tv.tv_sec + 1;	/* 1 second delay */
 
     /* insert into DAD queue */
@@ -708,6 +709,23 @@ nd6_dad_stop(struct in6_ifaddr *ia)
 }
 
 /* ------------------------------------------------------------------
+ * nd6_dad_flush - IPv6 stops: no address is being probed for any more.
+ * Each address took its entry with it when it was removed
+ * (in6_purgeaddr() -> nd6_dad_stop()); an entry found here has lost its
+ * address, and holds a pointer to nothing.
+ * ------------------------------------------------------------------ */
+void
+nd6_dad_flush(void)
+{
+    struct dadq *dp;
+
+    while((dp = dadq_head) != NULL) {
+        dadq_head = dp->next;
+        FREE(dp, M_PCB);
+    }
+}
+
+/* ------------------------------------------------------------------
  * nd6_dad_timer - called from nd6_timer() to drive DAD state machine.
  *
  * For each entry: send NS probe, check for completion.
@@ -719,7 +737,7 @@ nd6_dad_timer(void)
     struct timeval _tv;
     long now;
 
-    GetSysTime(&_tv);
+    GetUpTime(&_tv);
     now = _tv.tv_sec;
 
     pp = &dadq_head;

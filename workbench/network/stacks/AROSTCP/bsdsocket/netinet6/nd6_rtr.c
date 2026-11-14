@@ -52,6 +52,7 @@ int ip6_output(void *, ...);
 
 #include <protos/netinet/in_cksum_protos.h>
 #include <protos/net/route_protos.h>
+#include <net/netcore_map.h>        /* always the last include */
 
 /* Default router list (singly-linked) */
 static struct nd_defrouter *nd6_defrtrlist = NULL;
@@ -91,7 +92,7 @@ nd6_rtexpire(u_int32_t lifetime)
 
     if(lifetime == 0xffffffff)
         return 0;
-    GetSysTime(&_tv);
+    GetUpTime(&_tv);
     if(lifetime > (u_int32_t)(0x7fffffff - _tv.tv_sec))
         return 0;
     return _tv.tv_sec + (long)lifetime;
@@ -104,7 +105,7 @@ nd6_rtexpired(long expire)
 
     if(expire == 0)
         return 0;
-    GetSysTime(&_tv);
+    GetUpTime(&_tv);
     return expire < _tv.tv_sec;
 }
 
@@ -263,7 +264,7 @@ nd6_now(void)
 {
     struct timeval tv;
 
-    GetSysTime(&tv);
+    GetUpTime(&tv);
     return tv.tv_sec;
 }
 
@@ -597,6 +598,36 @@ nd6_purge_routers(struct ifnet *ifp)
 }
 
 /*
+ * nd6_rtr_flush - IPv6 stops: whatever is still on the three lists - the
+ * default routers, the routes they gave, the prefixes - is freed. The
+ * entries of each interface went with the interface
+ * (nd6_purge_routers(), nd6_purge_prefixes()), each taking its route out
+ * of the table, so this finds one only if its interface left the list of
+ * interfaces behind its back. Its route is not looked for: the caller
+ * empties IPv6's routing table as a whole next (rt_flushfamily()).
+ */
+void
+nd6_rtr_flush(void)
+{
+    struct nd_defrouter *dr;
+    struct nd_route_info *ri;
+    struct nd_prefix *pr;
+
+    while((dr = nd6_defrtrlist) != NULL) {
+        nd6_defrtrlist = dr->next;
+        FREE(dr, M_PCB);
+    }
+    while((ri = nd6_rtinfolist) != NULL) {
+        nd6_rtinfolist = ri->next;
+        FREE(ri, M_PCB);
+    }
+    while((pr = nd6_prefixlist) != NULL) {
+        nd6_prefixlist = pr->next;
+        FREE(pr, M_PCB);
+    }
+}
+
+/*
  * defrouter_notrouter - addr on ifp says it is no longer a router (a
  * Neighbor Advertisement with the Router flag clear): it leaves the default
  * router list, and the routes through it go, as FreeBSD's defrouter_del()
@@ -665,7 +696,7 @@ nd6_prefix_add(struct ifnet *ifp, struct nd_opt_prefix_info *pi)
     prefix.sin6_len    = sizeof(prefix);
     prefix.sin6_addr   = pi->nd_opt_pi_prefix;
 
-    GetSysTime(&_tv);
+    GetUpTime(&_tv);
 
     pr = nd6_prefix_lookup(&prefix, plen, ifp);
     if(pr) {
@@ -867,7 +898,7 @@ nd6_prefix_timer(void)
     struct nd_prefix *pr, **pp;
     struct timeval _tv;
 
-    GetSysTime(&_tv);
+    GetUpTime(&_tv);
 
     pp = &nd6_prefixlist;
     while((pr = *pp) != NULL) {
@@ -924,7 +955,7 @@ nd6_slaac_lifetimes(struct in6_ifaddr *ia, u_int32_t vltime, u_int32_t pltime,
     struct timeval _tv;
     u_int32_t now;
 
-    GetSysTime(&_tv);
+    GetUpTime(&_tv);
     now = (u_int32_t)_tv.tv_sec;
     if(!fresh && vltime <= 7200) {
         u_int32_t left = ia->ia6_lifetime_expire == 0 ? 0xffffffff :

@@ -56,9 +56,7 @@ extern struct Library *FDBase;      /* opened in amiga_fdhooks.c */
 
 #include <net/if_protos.h>
 #include <net/route_protos.h>
-#ifdef ENABLE_PACKET_FILTER
-#include "../net/ipfilter.h"
-#endif
+#include <net/netmodule.h>          /* net/netdemand.h: ioctl numbers a module serves */
 
 #include <bsdsocket/socketbasetags.h>
 
@@ -67,13 +65,13 @@ extern struct Library *FDBase;      /* opened in amiga_fdhooks.c */
 #include <kern/uipc_socket2_protos.h>
 
 /* Local protos */
-static int selscan(struct SocketBase *p,
+static int selscan(struct SocketBase *p, struct SocketWaiter *w,
                    fd_set *in, fd_set *ou, fd_set *ex, fd_mask *obits,
                    int nfd, int *retval, int *selitemcount_p);
-void selenter(struct SocketBase *p, struct newselitem **hdr);
+void selenter(struct SocketWaiter *w, struct newselitem **hdr);
 static void unselect(register struct newselbuf *sb);
 void selwakeup(struct newselitem **hdr);
-static int soo_select(struct socket *so, int which, struct SocketBase *p);
+static int soo_select(struct socket *so, int which, struct SocketWaiter *w);
 static int countSockets(struct SocketBase *libPtr, struct socket *so);
 
 /*
@@ -123,6 +121,9 @@ LONG __IoctlSocket(LONG fdes, ULONG cmd, caddr_t data, struct SocketBase *libPtr
     register u_int size;
     struct socket *so;
     spl_t s;
+    struct netdemand *nd = NULL;
+    const struct netioctl *nio;
+    int fenced = 1;
 
     /*
      * Note: Syscall semaphore is essential here if two processes can access
@@ -144,6 +145,23 @@ LONG __IoctlSocket(LONG fdes, ULONG cmd, caddr_t data, struct SocketBase *libPtr
     {
         volatile LONG cmdslot = (LONG)cmd;
         cmd = (ULONG)cmdslot;
+    }
+
+    /*
+     * A number a module serves, whose module is started - and its library
+     * loaded - when it is not running (net/netdemand.h): BEFORE the fence,
+     * because the start is done by the stack's task, which takes the fence
+     * for it. Held from here to the end of the call, so that the module
+     * is not stopped under it. For every other request one bit is tested.
+     * When the module cannot be had the request fails with why: ENXIO when
+     * the configuration leaves out what it needs (the filter engine on a
+     * stack without IPv4), ENOENT when it is not installed.
+     */
+    if(NETIOCTL_GROUP(cmd) && (nd = netioctl_demand(cmd)) != NULL &&
+            (error = netdemand_enter_error(nd, NULL)) != 0) {
+        nd = NULL;
+        fenced = 0;
+        goto Return;
     }
 
     ObtainSyscallSemaphore(libPtr);
@@ -228,6 +246,26 @@ LONG __IoctlSocket(LONG fdes, ULONG cmd, caddr_t data, struct SocketBase *libPtr
     }
 
     /*
+     * A number a module serves now: its handler, before the core's own
+     * groups. One that may wait is called without the fence (and without
+     * the socket, which could be closed meanwhile); the module's slot,
+     * held since before the fence, keeps it from being stopped meanwhile.
+     */
+    if(NETIOCTL_GROUP(cmd) && (nio = netioctl_find(cmd)) != NULL) {
+        if(nio->nio_flags & NIOF_UNFENCED) {
+            netioctl_handler handler = nio->nio_handler;
+
+            ReleaseSyscallSemaphore(libPtr);
+            fenced = 0;
+            error = (*handler)(NULL, cmd, data);
+            goto Return;
+        }
+        if((error = (*nio->nio_handler)(so, cmd, data)) != NETIOCTL_PASS)
+            goto Return;
+        /* not one it knows: as if the range were not taken */
+    }
+
+    /*
      * Interface/routing/protocol specific ioctls:
      * interface and routing ioctls should have a
      * different entry since a socket's unnecessary -- not really,
@@ -238,97 +276,7 @@ LONG __IoctlSocket(LONG fdes, ULONG cmd, caddr_t data, struct SocketBase *libPtr
         goto Return;
     }
     if(IOCGROUP(cmd) == 'r') {
-        /* Check for IPF/NAT ioctls first */
-        switch(cmd) {
-#ifdef ENABLE_PACKET_FILTER
-        case SIOCFRENB:
-            if(*(u_int *)data)
-                ipf_enable();
-            else
-                ipf_disable();
-            error = 0;
-            goto Return;
-
-        case SIOCIPFFL: {
-            int flags = *(int *)data;
-            int flushed = ipf_flush(flags);
-            *(int *)data = flushed;
-            error = 0;
-            goto Return;
-        }
-
-        case SIOCADAFR:	/* SIOCADDFR */
-            error = ipf_add_rule((struct ipf_rule *)data);
-            goto Return;
-
-        case SIOCINAFR:
-            error = ipf_insert_rule((struct ipf_rule *)data);
-            goto Return;
-
-        case SIOCRMAFR:	/* SIOCDELFR */
-            error = ipf_remove_rule((struct ipf_rule *)data);
-            goto Return;
-
-        case SIOCGETFS: {
-            struct ipf_state *st = (struct ipf_state *)data;
-            memcpy(st, &ipf_global, sizeof(*st));
-            error = 0;
-            goto Return;
-        }
-
-        case SIOCSETFF:
-            /* Set global log flags (future use) */
-            error = 0;
-            goto Return;
-
-        case SIOCGETFF:
-            *(u_int *)data = 0;	/* log flags, future use */
-            error = 0;
-            goto Return;
-
-        case SIOCFRZST: {
-            struct ipf_state *st = (struct ipf_state *)data;
-            memcpy(st, &ipf_global, sizeof(*st));
-            ipf_global.passed = 0;
-            ipf_global.blocked = 0;
-            ipf_global.logged = 0;
-            error = 0;
-            goto Return;
-        }
-
-        case SIOCADNAT:
-            error = ipnat_add_rule((struct ipnat_rule *)data);
-            goto Return;
-
-        case SIOCRMNAT:
-            error = ipnat_remove_rule((struct ipnat_rule *)data);
-            goto Return;
-
-        case SIOCFLNAT: {
-            int cleared = ipnat_clear_rules();
-            *(int *)data = cleared;
-            error = 0;
-            goto Return;
-        }
-
-        case SIOCCNATL: {
-            int flushed = ipnat_flush_entries();
-            *(int *)data = flushed;
-            error = 0;
-            goto Return;
-        }
-
-        case SIOCGNATS: {
-            struct ipnat_state *ns = (struct ipnat_state *)data;
-            memcpy(ns, &ipnat_global, sizeof(*ns));
-            error = 0;
-            goto Return;
-        }
-#endif /* ENABLE_PACKET_FILTER */
-
-        default:
-            break;	/* fall through to rtioctl */
-        }
+        /* (the filter and NAT numbers of the group are the filter engine's: ipf_ioctl(), net/ipfilter.c) */
         error = (rtioctl(cmd, data));
         goto Return;
     }
@@ -336,7 +284,10 @@ LONG __IoctlSocket(LONG fdes, ULONG cmd, caddr_t data, struct SocketBase *libPtr
                                         (struct mbuf *)(long)cmd, (struct mbuf *)data, (struct mbuf *)0));
 
 Return:
-    ReleaseSyscallSemaphore(libPtr);
+    if(fenced)
+        ReleaseSyscallSemaphore(libPtr);
+    if(nd != NULL)
+        netdemand_leave(nd);
     DOPTERR(if(error) log(LOG_ERR, "IoctlSocket(): error %ld on command 0x%08lx", (long)error, cmd);)
         API_STD_RETURN(error, 0);
 }
@@ -405,8 +356,20 @@ LONG __WaitSelect(ULONG nfds, fd_set *readfds, fd_set *writefds, fd_set *exeptfd
     ULONG sigmask = sigmp ? *sigmp : 0;
 
     struct newselbuf *newselbuf;
+    struct SocketWaiter *w;
 
     CHECK_TASK();
+
+    if(libPtr->closing) {
+        writeErrnoValue(libPtr, EBADF);
+        return -1;
+    }
+
+    /* the opener's waiter, or one lent to this thread of a shared base */
+    if((w = waiter_obtain(libPtr)) == NULL) {
+        writeErrnoValue(libPtr, ENOMEM);
+        return -1;
+    }
 
     if(nfds > libPtr->dTableSize)
         nfds = libPtr->dTableSize;	/* forgiving; slightly wrong */
@@ -432,11 +395,11 @@ LONG __WaitSelect(ULONG nfds, fd_set *readfds, fd_set *writefds, fd_set *exeptfd
      */
 
     obitsize = howmany(nfds, NFDBITS) * sizeof(fd_mask);
-    if(allocDataBuffer(&libPtr->selitems, 3 * obitsize) == FALSE) {
+    if(allocDataBuffer(&w->selitems, 3 * obitsize) == FALSE) {
         error = ENOMEM;
         goto Return;
     }
-    obits = (fd_mask *)libPtr->selitems.db_Addr;
+    obits = (fd_mask *)w->selitems.db_Addr;
 
     aligned_bzero((caddr_t)obits, 3 * obitsize);
 
@@ -445,9 +408,9 @@ LONG __WaitSelect(ULONG nfds, fd_set *readfds, fd_set *writefds, fd_set *exeptfd
      *	which are already true.  Clearing uu_sb
      *	will keep selenter from doing anything.
      */
-    libPtr->p_sb = 0;
+    w->sb = 0;
     ObtainSyscallSemaphore(libPtr);
-    error = selscan(libPtr, readfds, writefds, exeptfds,
+    error = selscan(libPtr, w, readfds, writefds, exeptfds,
                     obits, nfds, &retval, &selitemcount);
     ReleaseSyscallSemaphore(libPtr);
 
@@ -461,12 +424,12 @@ LONG __WaitSelect(ULONG nfds, fd_set *readfds, fd_set *writefds, fd_set *exeptfd
              * Send timeout if there is any.
              */
             if(timeout)
-                tsleep_send_timeout(libPtr, timeout);
+                tsleep_send_timeout(w, timeout);
 
             /*
              * Now, make sure there is room for all the selitems...
              */
-            if(allocDataBuffer(&libPtr->selitems,
+            if(allocDataBuffer(&w->selitems,
                                3 * obitsize + sizeof(struct newselbuf) +
                                selitemcount * sizeof(struct newselitem)) == FALSE) {
                 error = ENOMEM;
@@ -476,8 +439,8 @@ LONG __WaitSelect(ULONG nfds, fd_set *readfds, fd_set *writefds, fd_set *exeptfd
              * We need to clear obits again _if_ the memory area for it has
              * changed.
              */
-            if((fd_mask *)libPtr->selitems.db_Addr != obits) {
-                obits = (fd_mask *)libPtr->selitems.db_Addr;
+            if((fd_mask *)w->selitems.db_Addr != obits) {
+                obits = (fd_mask *)w->selitems.db_Addr;
                 aligned_bzero((caddr_t)obits, 3 * obitsize);
             }
             newselbuf = (struct newselbuf *)((caddr_t)obits + (3 * obitsize));
@@ -493,10 +456,10 @@ LONG __WaitSelect(ULONG nfds, fd_set *readfds, fd_set *writefds, fd_set *exeptfd
 
                 newselbuf->s_state = SB_WILLWAIT;
                 newselbuf->s_count = 0;
-                libPtr->p_sb = newselbuf;
+                w->sb = newselbuf;
 
                 ObtainSyscallSemaphore(libPtr);
-                error = selscan(libPtr, readfds, writefds, exeptfds,
+                error = selscan(libPtr, w, readfds, writefds, exeptfds,
                                 obits, nfds, &retval, &selitemcount);
                 ReleaseSyscallSemaphore(libPtr);
                 if(error || retval) {
@@ -517,16 +480,22 @@ LONG __WaitSelect(ULONG nfds, fd_set *readfds, fd_set *writefds, fd_set *exeptfd
                     ReleaseSemaphore(&select_semaphore);
                 } else {
                     newselbuf->s_state = SB_WAITING;
-                    tsleep_enter(libPtr, (caddr_t)newselbuf, "select");
+                    tsleep_enter(w, (caddr_t)newselbuf, "select");
                     ReleaseSemaphore(&select_semaphore);
                     /* ReleaseSemaphore(&syscall_semaphore); don't have this */
 
-                    error = tsleep_main(libPtr, sigmask);
+                    error = tsleep_main(libPtr, w, sigmask);
 
                     /* ObtainSemaphore(&syscall_semaphore); see above */
                     ObtainSemaphore(&select_semaphore);
                     unselect(newselbuf);
                     ReleaseSemaphore(&select_semaphore);
+
+                    /* woken because the shared base is being closed */
+                    if(libPtr->closing) {
+                        error = EBADF;
+                        break;
+                    }
 
                     if(error != 0) {
                         /*
@@ -549,9 +518,9 @@ LONG __WaitSelect(ULONG nfds, fd_set *readfds, fd_set *writefds, fd_set *exeptfd
                  *	Scan for true conditions. Clearing uu_sb
                  *	will keep selenter from doing anything.
                  */
-                libPtr->p_sb = 0;
+                w->sb = 0;
                 ObtainSyscallSemaphore(libPtr);
-                error = selscan(libPtr, readfds, writefds, exeptfds,
+                error = selscan(libPtr, w, readfds, writefds, exeptfds,
                                 obits, nfds, &retval, &selitemcount);
                 ReleaseSyscallSemaphore(libPtr);
                 if(error || retval)
@@ -559,12 +528,12 @@ LONG __WaitSelect(ULONG nfds, fd_set *readfds, fd_set *writefds, fd_set *exeptfd
             } /* while (TRUE) */
 
             if(timeout)		/* abort the timeout if any */
-                tsleep_abort_timeout(libPtr, timeout);
+                tsleep_abort_timeout(w, timeout);
         }
     }
 
 Return:
-    libPtr->p_sb = 0;
+    w->sb = 0;
 
 #define	putbits(name, x) \
   if (name) { \
@@ -586,7 +555,12 @@ Return:
     }
 #undef putbits
 
-    API_STD_RETURN(error, retval);
+    /* errno first: once its waiter is back, a closing base may go */
+    if(error != 0)
+        writeErrnoValue(libPtr, error);
+    waiter_release(libPtr, w);
+
+    return error == 0 ? retval : -1;
 }
 
 AROS_LH6(LONG, WaitSelect,
@@ -646,6 +620,7 @@ AROS_LH1(LONG, GetSocketEvents,
  */
 static int
 selscan(struct SocketBase *p,
+        struct SocketWaiter *w,
         fd_set *in,
         fd_set *ou,
         fd_set *ex,
@@ -662,6 +637,15 @@ selscan(struct SocketBase *p,
     int n = 0;
     int error = 0;
     u_int obitsize = howmany(nfd, NFDBITS); /* in longwords */
+
+    /* a closed base has no table any more */
+    if(p->dTable == NULL) {
+        *retval = 0;
+        *selitemcount_p = 0;
+        return (EBADF);
+    }
+    if(nfd > p->dTableSize)
+        nfd = p->dTableSize;
 
     for(which = 0; which < 3; which++) {
         switch(which) {
@@ -690,7 +674,7 @@ selscan(struct SocketBase *p,
                         break;
                     }
                     selitemcount++;
-                    if(soo_select(so, flag, p)) {
+                    if(soo_select(so, flag, w)) {
                         FD_SET(i + j, (fd_set *)
                                (obits + (which * obitsize)));
                         n++;
@@ -709,10 +693,10 @@ selscan(struct SocketBase *p,
  * Chain all select buffers that are waiting for
  * the same event.
  */
-void selenter(struct SocketBase 	*p,
+void selenter(struct SocketWaiter	*w,
               struct newselitem 	**hdr)
 {
-    register struct newselbuf *sb = p->p_sb;
+    register struct newselbuf *sb = w->sb;
 
     if(sb) {
         register struct newselitem **sip = hdr;
@@ -790,7 +774,7 @@ void selwakeup(struct newselitem **hdr)
 static int
 soo_select(struct socket *so,
            int which,
-           struct SocketBase *p)
+           struct SocketWaiter *w)
 {
     register spl_t s = splnet();
 
@@ -801,7 +785,7 @@ soo_select(struct socket *so,
             splx(s);
             return (1);
         }
-        sbselqueue(&so->so_rcv, p);
+        sbselqueue(&so->so_rcv, w);
         break;
 
     case FWRITE:
@@ -809,7 +793,7 @@ soo_select(struct socket *so,
             splx(s);
             return (1);
         }
-        sbselqueue(&so->so_snd, p);
+        sbselqueue(&so->so_snd, w);
         break;
 
     case 0:
@@ -818,7 +802,7 @@ soo_select(struct socket *so,
             splx(s);
             return (1);
         }
-        sbselqueue(&so->so_rcv, p);
+        sbselqueue(&so->so_rcv, w);
         break;
     }
     splx(s);

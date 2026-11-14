@@ -45,6 +45,15 @@
 #define ND6_LLINFO_PROBE	4	/* sending unicast NS probes */
 
 /*
+ * The times kept below in seconds (expire, preferred, probed, the RS and
+ * DAD timers) are on the monotonic clock, timer.device's GetUpTime(), as
+ * FreeBSD's are on time_uptime: setting the system time does not end a
+ * lifetime early or make it last longer. The addresses' lifetimes
+ * (in6_ifaddr) and the servers and domains of RA options (amiga_netdb.c)
+ * are on the same clock.
+ */
+
+/*
  * Neighbor cache entry (llinfo_nd6).
  * One per neighbor, linked in a doubly-linked list with sentinel.
  */
@@ -209,6 +218,10 @@ extern struct nd6stat nd6stat;
 
 /* --- nd6.c: core neighbor cache and NUD --- */
 void nd6_init(void);
+/* IPv6 stops: the neighbour cache, the per-interface information, the variables */
+void nd6_deinit(void);
+void nd6_dad_flush(void);		/* nd6_nbr.c: no address is probed for */
+void nd6_rtr_flush(void);		/* nd6_rtr.c: routers, their routes, prefixes */
 void nd6_ifattach(struct ifnet *);
 void nd6_ifdetach(struct ifnet *);
 struct nd_ifinfo *nd6_ifinfo(struct ifnet *);

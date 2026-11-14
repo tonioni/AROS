@@ -231,6 +231,8 @@ int connstatus;
     so->so_pgid = head->so_pgid;
     so->so_eventmask = head->so_eventmask;
     (void) soreserve(so, head->so_snd.sb_hiwat, head->so_rcv.sb_hiwat);
+    so->so_snd.sb_flags |= head->so_snd.sb_flags & SB_AUTOSIZE;
+    so->so_rcv.sb_flags |= head->so_rcv.sb_flags & SB_AUTOSIZE;
     soqinsque(head, so, soqueue);
     if((*so->so_proto->pr_usrreq)(so, PRU_ATTACH,
                                   (struct mbuf *)0, (struct mbuf *)0, (struct mbuf *)0)) {
@@ -238,6 +240,7 @@ int connstatus;
         (void) bsd_free((caddr_t)so, M_SOCKET);
         return ((struct socket *)0);
     }
+    so->so_proto->pr_domain->dom_refs++;    /* dropped in sofree() */
     if(connstatus) {
         sowakeup(head, &head->so_rcv);
 //		soevent(head, FD_ACCEPT);
@@ -338,11 +341,11 @@ struct socket *so;
  * Queue a process for a select on a socket buffer.
  */
 void
-sbselqueue(sb, cp)
+sbselqueue(sb, w)
 struct sockbuf *sb;
-struct SocketBase *cp;
+struct SocketWaiter *w;
 {
-    selenter(cp, &sb->sb_sel);
+    selenter(w, &sb->sb_sel);
     sb->sb_flags |= SB_SEL; /* notify us if something happens */
 }
 
@@ -404,8 +407,9 @@ register struct sockbuf *sb;
     }
     if(so->so_state & SS_ASYNC) {
 #ifdef AMITCP
-        if(so->so_pgid)
-            Signal(so->so_pgid->thisTask, so->so_pgid->sigIOMask);
+        /* a shared base has no task to signal until one sets the mask */
+        if(so->so_pgid && so->so_pgid->sigIOMask)
+            Signal(so->so_pgid->sigIOTask, so->so_pgid->sigIOMask);
 #else
         if(so->so_pgid < 0)
             gsignal(-so->so_pgid, SIGIO);
@@ -459,7 +463,7 @@ void soevent(struct socket *so, u_long event)
                 }
                 if(se) {
                     se->events = event;
-                    Signal(so->so_pgid->thisTask, so->so_pgid->sigEventMask);
+                    Signal(so->so_pgid->sigEventTask, so->so_pgid->sigEventMask);
                 } else
                     __log(LOG_CRIT, "Unable to send socket event, out of memory");
                 ReleaseSemaphore(&so->so_pgid->EventLock);
@@ -506,6 +510,22 @@ register struct socket *so;
 u_long sndcc, rcvcc;
 {
 
+    /*
+     * These are a protocol's default sizes, not a request of the
+     * application's (SO_SNDBUF and SO_RCVBUF go to sbreserve() and may be
+     * refused): one above what this machine's sb_max allows is brought down
+     * to it. A default sized for a large machine - UDP's 266 KB receive
+     * buffer against a 64 KB sb_max - otherwise failed here with ENOBUFS,
+     * and no socket of that protocol could be created at all.
+     */
+    {
+        u_long most = sb_max * mbconf.mclbytes / (MSIZE + mbconf.mclbytes);
+
+        if(sndcc > most)
+            sndcc = most;
+        if(rcvcc > most)
+            rcvcc = most;
+    }
     if(sbreserve(&so->so_snd, sndcc) == 0)
         goto bad;
     if(sbreserve(&so->so_rcv, rcvcc) == 0)
@@ -533,8 +553,22 @@ sbreserve(sb, cc)
 struct sockbuf *sb;
 u_long cc;
 {
+    return (sbreserve_max(sb, cc, sb_max));
+}
 
-    if(cc > sb_max * mbconf.mclbytes / (MSIZE + mbconf.mclbytes))
+/*
+ * sbreserve() under max in place of sb_max: TCP's buffer autosizing has
+ * its own bound (tcp_autobuf_grow()), so that sb_max, which SO_SNDBUF and
+ * SO_RCVBUF are checked against, need not be raised for every socket.
+ */
+int
+sbreserve_max(sb, cc, max)
+struct sockbuf *sb;
+u_long cc;
+u_long max;
+{
+
+    if(cc > max * mbconf.mclbytes / (MSIZE + mbconf.mclbytes))
         return (0);
     /*
      * Guard against a zero or absurdly small request. A misconfigured (or
@@ -546,7 +580,7 @@ u_long cc;
     if(cc < 2 * mbconf.mclbytes)
         cc = 2 * mbconf.mclbytes;
     sb->sb_hiwat = cc;
-    sb->sb_mbmax = MIN(cc * 2, sb_max);
+    sb->sb_mbmax = MIN(cc * 2, max);
     if(sb->sb_lowat > sb->sb_hiwat)
         sb->sb_lowat = sb->sb_hiwat;
     return (1);
