@@ -22,7 +22,29 @@
 #include "internalloadseg.h"
 #include "include/loadseg.h"
 
-#define GETHUNKPTR(x) ((UBYTE*)(BADDR(hunktab[x]) + sizeof(BPTR)))
+/* A 68k relocation can start at a word offset. m68k can access it
+   directly; other targets must not assume ULONG alignment. */
+static inline ULONG hunk_read_long(const void *src)
+{
+#ifdef __mc68000
+    return *(const ULONG *)src;
+#else
+    ULONG value;
+    __builtin_memcpy(&value, src, sizeof(value));
+    return value;
+#endif
+}
+
+static inline void hunk_write_long(void *dest, ULONG value)
+{
+#ifdef __mc68000
+    *(ULONG *)dest = value;
+#else
+    __builtin_memcpy(dest, &value, sizeof(value));
+#endif
+}
+
+#define GETHUNKPTR(x) ((UBYTE *)AROS_SEG_DATA(hunktab[x]))
 
 #ifndef __mc68000
 /* The relocations applied so far, for GSLI_68KRELOCS. An allocation failure
@@ -244,7 +266,8 @@ BPTR InternalLoadSeg_AOS(BPTR fh,
   D(bug("\tHunk count: %ld\n", numhunks));
 
   if (!hunktab) {
-    hunktab = ilsAllocVec(sizeof(BPTR) * (numhunks + 1 + 1), MEMF_CLEAR);
+    /* Entries 0 .. numhunks, plus the BNULL terminator */
+    hunktab = ilsAllocVec(sizeof(BPTR) * (numhunks + 1), MEMF_CLEAR);
     if (hunktab == NULL)
       ERROR(ERROR_NO_FREE_STORE);
   }
@@ -295,8 +318,8 @@ BPTR InternalLoadSeg_AOS(BPTR fh,
     D(bug(" memory"));
 
     /*
-     * Allocate enough space to store the code, the hunk length, and the
-     * next hunk pointer.
+     * Allocate space for the code. ilsAllocVec() adds the segment header
+     * that carries the hunk length and the link to the next hunk.
      * NB - On 64bit systems, Hunk segments are ALWAYS
      * allocated in the 32bit address space using MEMF_31BIT.
      * This is to make sure that relocatable symbols can correctly be
@@ -304,7 +327,7 @@ BPTR InternalLoadSeg_AOS(BPTR fh,
      * architectures, and so that traditional AmigaOS Font, and
      * Keymap files can be correctly processed and used.
      */
-    hunksize = lcount * 4 + sizeof(ULONG) + sizeof(BPTR);
+    hunksize = lcount * 4;
     hunkptr = ilsAllocVec(hunksize, req | MEMF_31BIT);
     if (!hunkptr)
       ERROR(ERROR_NO_FREE_STORE);
@@ -318,7 +341,7 @@ BPTR InternalLoadSeg_AOS(BPTR fh,
          pointer to the next hunk is located)
        */
     if (prevhunk)
-      ((BPTR *)(BADDR(prevhunk)))[0] = hunktab[i];
+      AROS_SEG_NEXT(prevhunk) = hunktab[i];
     prevhunk = hunktab[i];
   }
 
@@ -394,7 +417,8 @@ BPTR InternalLoadSeg_AOS(BPTR fh,
         D(bug("HUNK_RELOC32:\n"));
         while (1)
         {
-          ULONG *addr, val;
+          UBYTE *addr;
+          ULONG val;
           ULONG offset;
 
           if (hunk_long(&hr, &lcount))
@@ -420,14 +444,14 @@ BPTR InternalLoadSeg_AOS(BPTR fh,
             offset = AROS_BE2LONG(offset);
 
             //D(bug("\t\t0x%06lx\n", offset));
-            addr = (ULONG *)(GETHUNKPTR(lasthunk) + offset);
+            addr = GETHUNKPTR(lasthunk) + offset;
             NOTE_OFFSET(offset);
 
-            val = AROS_BE2LONG(*addr) + (IPTR)GETHUNKPTR(lcount);
+            val = AROS_BE2LONG(hunk_read_long(addr)) + (IPTR)GETHUNKPTR(lcount);
 
-            D(bug("\t %08x:    %08x ->", addr, *addr));
-            *addr = (ULONG)AROS_LONG2BE(val);
-            D(bug(" %08x (%08x)\n", *addr, val));
+            D(bug("\t %08x:    %08x ->", addr, hunk_read_long(addr)));
+            hunk_write_long(addr, (ULONG)AROS_LONG2BE(val));
+            D(bug(" %08x (%08x)\n", hunk_read_long(addr), val));
 
             --i;
           }
@@ -448,7 +472,8 @@ BPTR InternalLoadSeg_AOS(BPTR fh,
           D(if (reltype == HUNK_RELRELOC32) bug("HUNK_RELRELOC32:\n"));
           while (1)
           {
-            ULONG *addr, val;
+            UBYTE *addr;
+            ULONG val;
             ULONG offset;
 
             Wordcount++;
@@ -485,11 +510,11 @@ BPTR InternalLoadSeg_AOS(BPTR fh,
 
               D(if (reltype != HUNK_RELRELOC32)
                   bug("\t\t0x%06lx += 0x%lx\n", offset, GETHUNKPTR(lcount)));
-              addr = (ULONG *)(GETHUNKPTR(lasthunk) + offset);
+              addr = GETHUNKPTR(lasthunk) + offset;
               NOTE_OFFSET(offset);
 
               /* The address of the target hunk ... */
-              val = AROS_BE2LONG(*addr) + (IPTR)GETHUNKPTR(lcount);
+              val = AROS_BE2LONG(hunk_read_long(addr)) + (IPTR)GETHUNKPTR(lcount);
               if (reltype == HUNK_RELRELOC32)
               {
                 /* ... relative to this hunk */
@@ -500,7 +525,7 @@ BPTR InternalLoadSeg_AOS(BPTR fh,
                 /* ... relative to the relocated longword */
                 val -= (IPTR)GETHUNKPTR(lasthunk) + offset;
               }
-              *addr = (ULONG)AROS_LONG2BE(val);
+              hunk_write_long(addr, (ULONG)AROS_LONG2BE(val));
 
               --i;
             } /* while (i > 0)*/
@@ -564,11 +589,11 @@ BPTR InternalLoadSeg_AOS(BPTR fh,
         D(bug("Overlay table size: %d\n", lcount));
 
         /* See above for MEMF_31BIT explanation */
-        lcount = lcount * 4 + sizeof(ULONG) + sizeof(ULONG);
+        lcount = lcount * 4 + sizeof(ULONG);
         overlaytable = ilsAllocVec(lcount, MEMF_CLEAR | MEMF_31BIT);
         if (overlaytable == NULL)
           ERROR(ERROR_NO_FREE_STORE);
-        if (hunk_read(&hr, overlaytable, lcount - sizeof(ULONG)))
+        if (hunk_read(&hr, overlaytable, lcount))
             goto end;
         goto done;
       }
@@ -603,20 +628,20 @@ done:
     /* Clear caches */
     for (t = first; t < numhunks && t <= last; t++)
     {
-        hunksize = *((ULONG*)BADDR(hunktab[t]) - 1);
+        hunksize = AROS_SEG_SIZE(hunktab[t]);
         if (hunksize)
-          ils_ClearCache(BADDR(hunktab[t]), hunksize, CACRF_ClearI | CACRF_ClearD);
+          ils_ClearCache(AROS_SEG_BASE(hunktab[t]), hunksize, CACRF_ClearI | CACRF_ClearD);
     }
 #endif
 
     if (table)
       return firsthunk;
 
-    hunksize = *((ULONG*)BADDR(hunktab[0]) - 1);
+    hunksize = AROS_SEG_SIZE(hunktab[0]);
     if (last > first && hunksize >= 32 / 4)
     {
       /* NOTE: HUNK_OVERLAY is not required for overlay mode. */
-      ULONG *h = (ULONG*)(BADDR(hunktab[first]));
+      ULONG *h = (ULONG*)BADDR(hunktab[first]);
 
       if (h[2] == 0x0000abcd)
       {

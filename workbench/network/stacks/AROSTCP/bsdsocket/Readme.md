@@ -61,6 +61,16 @@ task created — gives that task a minimal base for the call (`api_hookbase_open
 timer, no descriptor table) and uses it as the sleep context, so the operation sleeps on the
 **caller's** base rather than the socket owner's. §3.2 explains why that is required.
 
+A base can ask to be signalled of changes, each with a signal mask of its own (`SocketBaseTags()`):
+`SBTC_SIG_ADDRESS_CHANGE_MASK` (Roadshow's) when an interface address is added, removed or ends its
+duplicate address detection, `SBTC_SIG_HOSTNAME_CHANGE_MASK` (74) when the host name changes
+(`sethostname()`: `Miami_sethostname()`, the `HOSTNAME` variable, the name first learnt from the
+host's address; setting the same name again is no change), and `SBTC_SIG_RECONFIG_MASK` at an
+in-place reload. A signal says only "read it again": it is not tied to one address or one change,
+changes made before the consumer runs come as one, and what it reads then (`SIOCGIFCONF`,
+`SIOCGIFAFLAG_IN6`, `gethostname()`) is the state as it is. The stack task does not wait for the
+list of bases to send one; a signal it cannot send yet goes from the next slow tick of the core.
+
 The API layer (`amiga_syscalls.c`) implements the Berkeley calls: each builds the necessary
 `mbuf`s (for example, an address `mbuf` with `m_len = addrlen` and `sa_len` set) and invokes the
 socket-layer entry points (`sobind`, `soconnect`, `sosend`, `soreceive`, …), which in turn dispatch
@@ -76,6 +86,18 @@ taken as it is, and a localhost name (RFC 6761 section 6.3: `localhost` and the 
 `.localhost`, any case, with or without the final dot) is the loopback address - 127.0.0.1, or
 `::1` for AF_INET6 - without the host table or the DNS; `getaddrinfo()` with AF_UNSPEC gives both.
 Anything else goes to the host table and the resolver in the configured order.
+A name in `.local` (any case, the final dot optional) is the links': it goes to multicast DNS in
+place of the DNS, never to a name server nor the resolver's cache (RFC 6762 section 3;
+`api/res_mdns.c`). The resolver asks mdnsd through `dnssd.library`, which it opens for the look-up
+and closes after it, in the calling task; nothing links against it. A look-up waits at most 3 s in
+all, and ends a quarter of a second after the first address. `getaddrinfo()` asks once for both
+families and gives an IPv6 link-local address with its zone, the interface it was learned on
+(`sin6_scope_id`, section 6.6), after the addresses that need none; `gethostbyname2()` leaves
+link-local addresses out, as a `hostent` has no room for their zone (`NO_DATA` when they are all
+there is). A name no host on the links has is `HOST_NOT_FOUND` (`EAI_NONAME`); with no mdnsd
+running it is `TRY_AGAIN` (`EAI_AGAIN`) at once, and a look-up broken off with Ctrl-C is
+`TRY_AGAIN` with `errno` `EINTR`, as for the DNS. Without `dnssd.library` a `.local` name is not
+found, and nothing else changes. Names made `.local` by the search list are not affected.
 The resolver (`res_search()`) searches as BIND 4.9's and resolv.conf(5) say, with `ndots` 1: a name
 with a dot is first tried as it is, and one not found that way, or one without a dot, is tried in
 each domain of the search list in turn (`RES_DNSRCH` is in `RES_DEFAULT`) - the static `DOMAIN`
@@ -477,9 +499,17 @@ Linux). A reset outside the receive window is dropped, and so is one before it, 
 code took for one in it. Only a reset at exactly the next expected sequence number ends the
 connection; any other in the window gets a challenge ACK, which a peer that has lost the
 connection answers with a reset at that number. A SYN on a synchronized connection gets a
-challenge ACK too, not a reset, and so does a segment whose ACK is older than SND.UNA by more than
-the peer's largest window (section 5.2), whose data is dropped. Challenge ACKs are limited to 5 a
+challenge ACK too, not a reset, whatever its sequence number (section 4.2; in TIME_WAIT one before
+the window gets none, and one beyond it may open a new connection). So does a segment whose ACK is
+older than SND.UNA by more than the peer's largest window (section 5.2), whose data is dropped. Challenge ACKs are limited to 5 a
 second on each connection (section 7), not for all of them together.
+
+A segment that is not acceptable leaves the connection's options as they are. Those of a SYN - MSS,
+window scale, SACK, timestamps - count only where a SYN may open the connection (RFC 9293 section
+3.7.1). A segment
+that ends before the last ACK sent, which is kept for its ACK or RST alone, does not change TS.Recent
+(RFC 7323 section 5.3, as FreeBSD): taken from any segment, a newer timestamp made PAWS drop what
+the peer sent next. `cunit-net-tcpsynopt`.
 
 The ACK that answers a dropped segment - an ACK of data not yet sent, a segment outside the window
 or failing PAWS, one in TIME_WAIT - is limited the same way, 5 a second on each connection, with a
@@ -683,7 +713,7 @@ announced again as when it was added (`nd6_dad_announce()`: `RTM_NEWADDR` and th
 `SBTC_SIG_ADDRESS_CHANGE_MASK` signal), after its flags have changed, so a program woken by it finds
 it usable or `IN6_IFF_DUPLICATED`. The stack task does not wait to send that signal
 (`api_sendaddrchange()`): a task opening or closing the library may hold the list it walks and wait
-for the stack; the signal then goes from the next `nd6_timer()` tick. A prefix gets one temporary address (RFC 4941) at a time: another is made when a Router
+for the stack; the signal then goes from the next slow tick of the core (§3.1). A prefix gets one temporary address (RFC 4941) at a time: another is made when a Router
 Advertisement repeats the prefix after the current one is deprecated.
 
 A prefix is on-link on the link it is advertised on: the prefix list has an entry per (prefix,

@@ -71,11 +71,17 @@ def prepare(source, output):
         assert len(found) == 1, (name, found)
         constants.append('#define ' + name + ' ' + found[0])
     # The independent generated layout places pr_CES; it is not derived
-    # from the helper under test.
-    assert re.search(r'\{\s*224,\s*712,.*?/\* pr_CES \*/', layouts.read_text())
+    # from the helper under test. A tree whose layouts follow the target
+    # writes the row with SHADOW_FIELD(), an earlier one with two numbers.
+    assert re.search(r'SHADOW_FIELD\(\s*224, 4, Process, pr_CES\)'
+                     r'|\{\s*224,\s*712,.*?/\* pr_CES \*/', layouts.read_text())
     ces = re.findall(r'^#define\s+M68K_PR_CES\s+(\d+)', offsets.read_text(), re.M)
     assert not ces or ces == ['224'], ces
     constants.append('#define M68K_PR_CES 224')
+    # tc_UserData has its own name where the tree clears it by name.
+    userdata = re.findall(r'^#define\s+M68K_TC_USERDATA\s+(\d+)', offsets.read_text(), re.M)
+    assert not userdata or userdata == ['88'], userdata
+    constants.append('#define M68K_TC_USERDATA 88')
     (output / 'constants.inc').write_text('\n'.join(constants) + '\n')
     has_helper = bool(re.search(r'^void m68k_process_streams\(', shadow.read_text(), re.M))
     body = (extract_function(runtime, 'm68k_bptr_out') + '\n' +
